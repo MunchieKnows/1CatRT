@@ -85,6 +85,8 @@ pub struct UnifiedLmHead {
     pub rank: usize,
     pub tp_size: usize,
     pub vocab_size: i32,
+    /// Original unpadded vocab size (`0` = `vocab_size`). Ranks owning tail rows mask to `-inf`.
+    pub unpadded_vocab_size: i32,
     pub hidden_size: i32,
     pub vocab_local: i32,
     pub vocab_offset: i32,
@@ -159,6 +161,7 @@ impl UnifiedLmHead {
             rank: cfg.rank,
             tp_size: cfg.tp_size,
             vocab_size: cfg.vocab_size,
+            unpadded_vocab_size: 0,
             hidden_size: cfg.hidden_size,
             vocab_local: cfg.vocab_local,
             vocab_offset: cfg.vocab_offset,
@@ -185,6 +188,12 @@ impl UnifiedLmHead {
             qpn4_draft: None,
             hot_qpn_draft: None,
         })
+    }
+
+    #[inline]
+    pub fn with_unpadded_vocab_size(mut self, unpadded: i32) -> Self {
+        self.unpadded_vocab_size = unpadded.clamp(0, self.vocab_size);
+        self
     }
 
     #[inline]
@@ -234,7 +243,7 @@ impl UnifiedLmHead {
         self.p2p_ll_handle.get().and_then(Option::as_ref)
     }
 
-    /// Lazily initializes the TP4 NVLink P2P-LL handle once (lock-free, safe outside graph capture).
+    /// Lazily initializes the TP2/TP4 NVLink/PCIe P2P-LL handle once (lock-free, safe outside graph capture).
     /// When `strict_err` is true, returns initialization errors; otherwise warns and falls back cleanly.
     pub fn ensure_p2p_ll_ready(
         &self,
@@ -244,7 +253,7 @@ impl UnifiedLmHead {
         if let Some(opt) = self.p2p_ll_handle.get() {
             return Ok(opt.as_ref());
         }
-        if self.tp_size != 4 {
+        if !matches!(self.tp_size, 2 | 4) {
             return Ok(None);
         }
         let Some(c) = comm else {
@@ -522,6 +531,7 @@ impl UnifiedLmHead {
             min_hmma_vocab,
             stream,
         )?;
+        self.mask_padded_tail_fp16(num_rows, stream)?;
         if self.vocab_owned() {
             ops_lm_head::local_argmax_fp16(
                 DevicePtr::from_buf(&self.d_logits),
@@ -545,7 +555,7 @@ impl UnifiedLmHead {
         stream: OnecatStream,
     ) -> Result<bool> {
         if self.sharded
-            && self.tp_size == 4
+            && matches!(self.tp_size, 2 | 4)
             && (1..=512).contains(&num_rows)
             && !self.d_verify_tokens.is_empty()
             && let Some(handle) = self.p2p_ll_handle()
@@ -584,7 +594,7 @@ impl UnifiedLmHead {
             if self.tp_size > 1 {
                 if use_p2p_ll
                     && self.top1_policy == LmHeadTop1Policy::P2pLl1HopTop1x
-                    && self.tp_size == 4
+                    && matches!(self.tp_size, 2 | 4)
                     && (1..=512).contains(&num_rows)
                     && let Some(handle) = self.ensure_p2p_ll_ready(comm, strict_p2p_ll_err)?
                 {

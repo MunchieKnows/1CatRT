@@ -109,6 +109,26 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
 OnecatStatus onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
+// 1-stage zero-barrier sentinel-push AllReduce + fused post-RMSNorm + residual
+// add + next pre-RMSNorm (sandwich-norm, FP16, optional K16-packed twin output).
+typedef struct OnecatCommSandwichNormDesc {
+  void* hidden_inout;            // [num_tokens, hidden_size] FP16 (in: partial, out: next normed)
+  void* residual_inout;          // [num_tokens, hidden_size] FP16 (updated in place)
+  const void* post_norm_weight;  // [hidden_size] FP16
+  const void* next_norm_weight;  // [hidden_size] FP16
+  void* k16_output;              // Optional K16 output of `hidden_inout` (NULL when unused)
+  int32_t num_tokens;
+  int32_t hidden_size;
+  float post_eps;
+  float next_eps;
+  bool post_gemma_style;
+  bool next_gemma_style;
+  bool recv_only;
+} OnecatCommSandwichNormDesc;
+
+OnecatStatus onecat_comm_1stage_push_sandwich_norm_fp16(
+    OnecatComm comm, const OnecatCommSandwichNormDesc* desc, OnecatStream stream);
+
 // 1-stage zero-barrier sentinel-push AllReduce + multi-stream wide residual
 // write + optional dual-read RMSNorm (FP16).
 typedef struct OnecatCommWideResDesc {
@@ -155,6 +175,28 @@ typedef struct OnecatCommMoeRouteSumRmsNormDesc {
 OnecatStatus onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
     OnecatComm comm, const OnecatCommMoeRouteSumRmsNormDesc* desc,
     OnecatStream stream);
+
+// 1-stage zero-barrier sentinel-push AllReduce + HyperConnection Combine
+// + optional GemmaRMSNorm (+ optional next-sublayer injection dot), FP16.
+typedef struct OnecatCommHcCombineDesc {
+  const void* x_residual;     // [num_tokens, hc_count, hidden_size] FP16
+  const void* block_partial;  // [num_tokens, hidden_size] FP16 rank-local partial
+  const void* inj_logits;     // [num_tokens, hc_count] FP16
+  const void* norm_w;         // Optional [hidden_size] or [hc_count, hidden_size] FP16
+  const void* next_w_inj;     // Optional [hc_count, hc_count * hidden_size] FP16
+  void* out_hyper;            // [num_tokens, hc_count, hidden_size] FP16 (may alias x_residual)
+  void* out_normed;           // Optional [num_tokens, hc_count, hidden_size] FP16
+  void* out_next_inj;         // Optional [num_tokens, hc_count] FP16 (may alias inj_logits)
+  int32_t num_tokens;
+  int32_t hc_count;           // <= 0 defaults to 4 (only 4 supported)
+  int32_t hidden_size;        // <= 0 defaults to 2048 (supports 2048, 2560)
+  float eps;
+  bool per_branch_weight;
+  uint8_t _pad[7];
+} OnecatCommHcCombineDesc;
+
+OnecatStatus onecat_comm_1stage_push_hc_combine_rms_norm_fp16(
+    OnecatComm comm, const OnecatCommHcCombineDesc* desc, OnecatStream stream);
 
 OnecatStatus onecat_comm_top1x_argmax(OnecatComm comm, const void* local_packed,
                                       int32_t* out_ids, int32_t num_rows,

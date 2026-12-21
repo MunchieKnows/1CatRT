@@ -323,6 +323,42 @@ impl Default for OnecatCommRmsNormDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatCommSandwichNormDesc {
+    pub hidden_inout: *mut c_void,
+    pub residual_inout: *mut c_void,
+    pub post_norm_weight: *const c_void,
+    pub next_norm_weight: *const c_void,
+    pub k16_output: *mut c_void,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub post_eps: f32,
+    pub next_eps: f32,
+    pub post_gemma_style: bool,
+    pub next_gemma_style: bool,
+    pub recv_only: bool,
+}
+
+impl Default for OnecatCommSandwichNormDesc {
+    fn default() -> Self {
+        Self {
+            hidden_inout: std::ptr::null_mut(),
+            residual_inout: std::ptr::null_mut(),
+            post_norm_weight: std::ptr::null(),
+            next_norm_weight: std::ptr::null(),
+            k16_output: std::ptr::null_mut(),
+            num_tokens: 0,
+            hidden_size: 0,
+            post_eps: 0.0,
+            next_eps: 0.0,
+            post_gemma_style: false,
+            next_gemma_style: false,
+            recv_only: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatCommWideResDesc {
     pub streams_in: *const c_void,
     pub streams_out: *mut c_void,
@@ -395,6 +431,46 @@ impl Default for OnecatCommMoeRouteSumRmsNormDesc {
             top_k: 0,
             hidden_size: 0,
             eps: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCommHcCombineDesc {
+    pub x_residual: *const c_void,
+    pub block_partial: *const c_void,
+    pub inj_logits: *const c_void,
+    pub norm_w: *const c_void,
+    pub next_w_inj: *const c_void,
+    pub out_hyper: *mut c_void,
+    pub out_normed: *mut c_void,
+    pub out_next_inj: *mut c_void,
+    pub num_tokens: i32,
+    pub hc_count: i32,
+    pub hidden_size: i32,
+    pub eps: f32,
+    pub per_branch_weight: bool,
+    pub _pad: [u8; 7],
+}
+
+impl Default for OnecatCommHcCombineDesc {
+    fn default() -> Self {
+        Self {
+            x_residual: std::ptr::null(),
+            block_partial: std::ptr::null(),
+            inj_logits: std::ptr::null(),
+            norm_w: std::ptr::null(),
+            next_w_inj: std::ptr::null(),
+            out_hyper: std::ptr::null_mut(),
+            out_normed: std::ptr::null_mut(),
+            out_next_inj: std::ptr::null_mut(),
+            num_tokens: 0,
+            hc_count: 0,
+            hidden_size: 0,
+            eps: 0.0,
+            per_branch_weight: false,
+            _pad: [0; 7],
         }
     }
 }
@@ -6382,6 +6458,11 @@ unsafe extern "C" {
         desc: *const OnecatCommRmsNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_1stage_push_sandwich_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommSandwichNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_1stage_push_wide_res_rmsnorm_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommWideResDesc,
@@ -6395,6 +6476,11 @@ unsafe extern "C" {
     pub fn onecat_comm_1stage_push_moe_route_sum_rms_norm_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommMoeRouteSumRmsNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_1stage_push_hc_combine_rms_norm_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommHcCombineDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_top1x_argmax(
@@ -7115,6 +7201,12 @@ unsafe extern "C" {
         desc: *const OnecatQsaSparseAttnDesc,
         q_gate: *const c_void,
         min_sparse_kv_len: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_qsa_sparse_prefill_union_d256(
+        sess: OnecatSession,
+        desc: *const OnecatQsaSparseAttnDesc,
+        q_gate: *const c_void,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_qsa_sparse_prefill_union_d256_fp16(
