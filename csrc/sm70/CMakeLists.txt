@@ -138,6 +138,7 @@ onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_qwen4_v41_inkling "tests/test_qwen4_v41_inkling")
 onecat_add_test_if_exists(test_vision "tests/test_vision")
 onecat_add_test_if_exists(test_wna16 "tests/test_wna16")
+onecat_add_test_if_exists(bench_fp16_dense_tc "tests/bench_fp16_dense_tc")
 onecat_add_test_if_exists(test_gguf "tests/test_gguf")
 onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
 onecat_add_test_if_exists(test_gdp_kernel "tests/test_gdp_kernel")
@@ -147,6 +148,7 @@ onecat_add_test_if_exists(test_comm_allgather_stress "tests/test_comm_allgather_
 if(TEST test_comm_allgather_stress)
   set_tests_properties(test_comm_allgather_stress PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
