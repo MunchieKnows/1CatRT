@@ -599,6 +599,7 @@ impl ContinuousScheduler {
             completion_tokens: victim.generated_tokens.len(),
             logprob_info: None,
             matched_stop: None,
+            telemetry: None,
         });
     }
 

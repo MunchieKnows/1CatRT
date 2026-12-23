@@ -715,6 +715,7 @@ impl ContinuousScheduler {
                 completion_tokens: 0,
                 logprob_info: None,
                 matched_stop: None,
+                telemetry: None,
             });
             return;
         }
@@ -739,6 +740,7 @@ impl ContinuousScheduler {
                 completion_tokens: 0,
                 logprob_info: None,
                 matched_stop: None,
+                telemetry: None,
             });
             return;
         }
@@ -986,6 +988,7 @@ impl ContinuousScheduler {
                 completion_tokens: entry.preempted_generated_tokens.len(),
                 logprob_info: None,
                 matched_stop: None,
+                telemetry: None,
             });
             self.fail_pending_pd_hold(seq_id, "capacity exceeded on idle engine");
             self.promote_prefix_leader_followers(seq_id);
@@ -1026,6 +1029,7 @@ impl ContinuousScheduler {
                         completion_tokens: 0,
                         logprob_info: None,
                         matched_stop: None,
+                        telemetry: None,
                     });
                 }
                 continue;
@@ -1044,6 +1048,7 @@ impl ContinuousScheduler {
                         completion_tokens: 0,
                         logprob_info: None,
                         matched_stop: None,
+                        telemetry: None,
                     });
                 }
                 continue;
@@ -1138,6 +1143,7 @@ impl ContinuousScheduler {
                     req.sampling.stop_strings.clone(),
                     req.tx.clone(),
                 )
+                .with_queued_at(entry.enqueued_at)
             });
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
@@ -1287,6 +1293,7 @@ impl ContinuousScheduler {
                         completion_tokens: seq.generated_tokens.len(),
                         logprob_info: None,
                         matched_stop: None,
+                        telemetry: None,
                     });
                 }
                 return None;

@@ -470,6 +470,7 @@ impl ContinuousScheduler {
                     entry.req.sampling.stop_strings.clone(),
                     entry.req.tx.clone(),
                 )
+                .with_queued_at(entry.enqueued_at)
             });
             // On Hybrid GDN models, stop the Prefill Lane at the final block-aligned replay
             // boundary `((prompt_len - 1) / bs) * bs` so the last lane chunk lands directly on
