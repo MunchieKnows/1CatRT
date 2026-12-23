@@ -516,6 +516,10 @@ impl ModelRunner for Qwen4MoeRank {
         self.dflash2.is_some()
     }
 
+    fn can_replay_mtp_graphs(&self, comm: Option<&Comm>) -> bool {
+        self.dflash2.is_some() || self.can_capture_mtp_lm_head(comm)
+    }
+
     fn spec_capture_widths(&self) -> Vec<usize> {
         crate::blocks::dflash2::discrete_spec_capture_widths(self.mtp_steps())
     }
@@ -640,7 +644,6 @@ impl ModelRunner for Qwen4MoeRank {
         self.execute_mtp_sync_impl(sess, comm, graph_cache, sync, stream)
     }
 
-    #[inline]
     fn mtp_sync_launched_in_round(&self) -> bool {
         self.dflash2
             .as_ref()
@@ -657,7 +660,6 @@ impl ModelRunner for Qwen4MoeRank {
         self.spec_timer.take_last()
     }
 
-    #[inline]
     fn kv_host_bytes_per_block(&self) -> usize {
         self.kv_host_bytes_per_block_impl()
     }
@@ -718,7 +720,6 @@ impl ModelRunner for Qwen4MoeRank {
         self.prefetch_kv_block_from_host_async_impl(src_host_buf, block_id, dma_stream, done_event)
     }
 
-    #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {
         self.gdn_host_bytes_per_slot_impl()
     }
@@ -743,7 +744,6 @@ impl ModelRunner for Qwen4MoeRank {
         self.prefetch_gdn_slot_from_host_async_impl(src_host_buf, slot, dma_stream, done_event)
     }
 
-    #[inline]
     fn supports_embeddings(&self) -> bool {
         true
     }

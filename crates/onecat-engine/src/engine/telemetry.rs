@@ -11,6 +11,7 @@ use onecat_plan::{
 use serde::Serialize;
 use tracing::{info, warn};
 
+use super::host_kv_slab::prefix_state_restore_note;
 use super::types::RankInitReport;
 
 mod suffix;
@@ -304,6 +305,9 @@ pub(super) fn print_ready_and_kv_banner(
         plan.kv_codec,
     ) {
         warn!("{msg}");
+    }
+    if let Some(note) = prefix_state_restore_note(model_cfg, plan, kv.prefix_gdn_slots) {
+        warn!("{note}");
     }
 }
 
