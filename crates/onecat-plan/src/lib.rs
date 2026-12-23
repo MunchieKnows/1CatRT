@@ -17,6 +17,7 @@ mod prefix_budget;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 mod qwen4_budget;
 pub mod scheduler_config;
+pub mod vision_switch;
 mod vram_budget;
 
 /// Widest speculative verification round, in draft tokens: a round verifies `k + 1` tokens

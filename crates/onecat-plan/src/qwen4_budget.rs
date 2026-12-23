@@ -40,6 +40,9 @@ struct VisionProbeTensor {
 /// Checks `rank0.1cw` manifest for packed ViT weights (`visual.patch_embed.proj.weight` or
 /// `model.visual.patch_embed.proj.weight`). Returns `None` when no valid `rank0.1cw` is present.
 fn pack_has_vision_weights(pack_dir: &Path) -> Option<bool> {
+    if crate::vision_disabled_by_env() {
+        return Some(false);
+    }
     if pack_dir.as_os_str().is_empty() {
         return None;
     }
@@ -491,7 +494,8 @@ fn estimate_qwen4_weights_bytes(
     } else {
         0.0
     };
-    let vision_bytes = if (model_cfg.num_experts >= 512 || model_cfg.has_qsa_layers())
+    let vision_bytes = if !crate::vision_disabled_by_env()
+        && (model_cfg.num_experts >= 512 || model_cfg.has_qsa_layers())
         && model_cfg.architecture.contains("ConditionalGeneration")
     {
         856.0 * (MIB as f64)

@@ -563,12 +563,7 @@ impl Qwen4ExecView<'_> {
                 && sh.qsa_indexer_dim == 128
             {
                 let budget = if can_g4_dense { sh.qsa_indexer_budget } else { 0 };
-                let skip_dense_c1_sparse = !can_g4_dense
-                    || (self.allow_verify_gdn_3in1
-                        && num_seqs == 1
-                        && max_q_len > 1
-                        && sh.dflash2.is_some());
-                if !skip_dense_c1_sparse {
+                if can_g4_dense {
                     ops_attn::qsa_dense_decode_g4_m8_fp16(
                         &OnecatQsaDenseDecodeDesc {
                             q: sc.d_qkv.as_ptr(),
