@@ -5167,6 +5167,138 @@ bool test_qsa_batched_b1_to_16_and_dflash_g4(OnecatSession sess,
     }
   }
 
+  // 1c. Green Context SM-partition (16-SM & 32-SM) QSA CoopMerge deadlock regression test
+  //     (TP=2 Qwen4-35B geometry: B=1, HQ=8, HKV=1, T=8, seq_len=640, topk=32 -> 20/16 tiles).
+  {
+    constexpr int32_t gB = 1;
+    constexpr int32_t gHQ = 8;
+    constexpr int32_t gHKV = 1;
+    constexpr int32_t gT = 8;
+    constexpr int32_t gPhys = 64;
+    constexpr int32_t gMaxBlk = 48;
+    constexpr int32_t gTopk = 32;
+    constexpr int32_t gSeqLen = 640;  // 40 dense pages = 20 tiles, 32 sparse pages = 16 tiles
+    std::vector<half> h_q(static_cast<size_t>(gT) * gHQ * kD);
+    std::vector<half> h_kc(static_cast<size_t>(gPhys) * kBlockSize * gHKV * kD);
+    std::vector<half> h_vc(static_cast<size_t>(gPhys) * kBlockSize * gHKV * kD);
+    for (auto& v : h_q) v = __float2half_rn(dist(rng));
+    for (auto& v : h_kc) v = __float2half_rn(dist(rng));
+    for (auto& v : h_vc) v = __float2half_rn(dist(rng));
+    std::vector<int32_t> h_bt(gMaxBlk, 0);
+    for (int32_t p = 0; p < gMaxBlk; ++p) {
+      h_bt[p] = (p * 5 + 3) % gPhys;
+    }
+    std::vector<int32_t> h_sl = {gSeqLen};
+    std::vector<int32_t> h_t2s(gT, 0), h_qpos(gT, 0);
+    std::vector<int32_t> h_topk(static_cast<size_t>(gT) * gTopk, -1);
+    for (int32_t j = 0; j < gT; ++j) {
+      h_qpos[j] = gSeqLen - gT + j;
+      for (int32_t i = 0; i < gTopk; ++i) {
+        h_topk[static_cast<size_t>(j) * gTopk + i] = 39 - i;
+      }
+    }
+    DevBuf<half> d_gq(sess, h_q.size()), d_gkc(sess, h_kc.size()),
+        d_gvc(sess, h_vc.size()), d_ref_d(sess, h_q.size()),
+        d_ref_s(sess, h_q.size()), d_out_d(sess, h_q.size()),
+        d_out_s(sess, h_q.size());
+    DevBuf<int32_t> d_gbt(sess, h_bt.size()), d_gsl(sess, gB),
+        d_gt2s(sess, gT), d_gqpos(sess, gT), d_gtopk(sess, h_topk.size());
+    CHECK_TRUE(d_gq.upload(h_q, st) && d_gkc.upload(h_kc, st) &&
+                   d_gvc.upload(h_vc, st) && d_gbt.upload(h_bt, st) &&
+                   d_gsl.upload(h_sl, st) && d_gt2s.upload(h_t2s, st) &&
+                   d_gqpos.upload(h_qpos, st) && d_gtopk.upload(h_topk, st),
+               "upload Green Context QSA CoopMerge inputs");
+    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+    OnecatQsaDenseDecodeDesc dd{};
+    dd.q = d_gq.ptr;
+    dd.k_cache = d_gkc.ptr;
+    dd.v_cache = d_gvc.ptr;
+    dd.block_table = d_gbt.ptr;
+    dd.token_to_seq = d_gt2s.ptr;
+    dd.seq_lens = d_gsl.ptr;
+    dd.query_positions = d_gqpos.ptr;
+    dd.q_gate = nullptr;
+    dd.output = d_ref_d.ptr;
+    dd.workspace = d_ws.ptr;
+    dd.workspace_bytes = d_ws.count;
+    dd.num_seqs = gB;
+    dd.num_tokens = gT;
+    dd.max_blocks_per_seq = gMaxBlk;
+    dd.num_q_heads = gHQ;
+    dd.num_kv_heads = gHKV;
+    dd.block_size = kBlockSize;
+    dd.softmax_scale = sm_scale;
+    dd.max_dense_kv_len = 2048;
+
+    OnecatQsaSparseAttnDesc sd{};
+    sd.q = d_gq.ptr;
+    sd.k_cache = d_gkc.ptr;
+    sd.v_cache = d_gvc.ptr;
+    sd.block_table = d_gbt.ptr;
+    sd.topk_pages = d_gtopk.ptr;
+    sd.token_to_seq = d_gt2s.ptr;
+    sd.seq_lens = d_gsl.ptr;
+    sd.query_positions = d_gqpos.ptr;
+    sd.output = d_ref_s.ptr;
+    sd.workspace = d_ws.ptr;
+    sd.workspace_bytes = d_ws.count;
+    sd.num_seqs = gB;
+    sd.num_tokens = gT;
+    sd.topk_num_pages = gTopk;
+    sd.max_blocks_per_seq = gMaxBlk;
+    sd.num_q_heads = gHQ;
+    sd.num_kv_heads = gHKV;
+    sd.head_dim = kD;
+    sd.block_size = kBlockSize;
+    sd.softmax_scale = sm_scale;
+    sd.kv_codec = ONECAT_KV_FP16;
+
+    CHECK_OK(onecat_qsa_dense_decode_g4_m8_fp16(&dd, st));
+    CHECK_OK(onecat_qsa_sparse_decode_gated(sess, &sd, nullptr, 0, st));
+    std::vector<half> ref_d_h, ref_s_h;
+    CHECK_TRUE(d_ref_d.download(ref_d_h, st) && d_ref_s.download(ref_s_h, st),
+               "download full-stream QSA CoopMerge baseline");
+    std::vector<double> ref_d(ref_d_h.size()), ref_s(ref_s_h.size());
+    for (size_t i = 0; i < ref_d.size(); ++i) {
+      ref_d[i] = static_cast<double>(__half2float(ref_d_h[i]));
+      ref_s[i] = static_cast<double>(__half2float(ref_s_h[i]));
+    }
+
+    dd.output = d_out_d.ptr;
+    sd.output = d_out_s.ptr;
+    for (int32_t req_sms : {16, 32}) {
+      OnecatSmPartition p_primary = nullptr;
+      OnecatSmPartition p_remainder = nullptr;
+      CHECK_OK(onecat_sm_partition_create_pair(sess, req_sms, &p_primary,
+                                               &p_remainder));
+      OnecatStream p_st = onecat_sm_partition_stream(p_primary);
+      const OnecatStatus d_st = onecat_qsa_dense_decode_g4_m8_fp16(&dd, p_st);
+      const OnecatStatus s_st =
+          (d_st == ONECAT_OK)
+              ? onecat_qsa_sparse_decode_gated(sess, &sd, nullptr, 0, p_st)
+              : d_st;
+      std::vector<half> got_d_h, got_s_h;
+      const bool dl_ok = (s_st == ONECAT_OK) &&
+                         d_out_d.download(got_d_h, p_st) &&
+                         d_out_s.download(got_s_h, p_st);
+      onecat_sm_partition_destroy(p_primary);
+      onecat_sm_partition_destroy(p_remainder);
+      CHECK_OK(d_st);
+      CHECK_OK(s_st);
+      CHECK_TRUE(dl_ok, "download Green Context QSA CoopMerge outputs");
+      std::vector<double> got_d(got_d_h.size()), got_s(got_s_h.size());
+      for (size_t i = 0; i < got_d.size(); ++i) {
+        got_d[i] = static_cast<double>(__half2float(got_d_h[i]));
+        got_s[i] = static_cast<double>(__half2float(got_s_h[i]));
+      }
+      CHECK_TRUE(cosine_similarity(ref_d, got_d) > 0.9999,
+                 "Green Context QSA dense CoopMerge parity > 0.9999");
+      CHECK_TRUE(cosine_similarity(ref_s, got_s) > 0.9999,
+                 "Green Context QSA sparse CoopMerge parity > 0.9999");
+    }
+  }
+
   // 2. DFlash2 context paged GQA G=4 (>16K effective KV span) parity test!
   {
     constexpr int32_t kB = 2;

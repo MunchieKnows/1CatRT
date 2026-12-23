@@ -4,8 +4,8 @@
 
 #include "qsa_common.cuh"
 #include "sm70_fa2_common.cuh"
-
-#include <atomic>
+#include "../common/func_attr_once.hpp"
+#include "comm/nvlink_comm_common.cuh"
 
 namespace {
 
@@ -1037,10 +1037,23 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
     const int32_t max_rows_per_seq =
         (desc->num_seqs == 1) ? desc->num_tokens : 8;
     const int32_t u_stride = max_rows_per_seq * desc->topk_num_pages;
-    // B=1: 80 CTAs (S=20 <= 128 resident on 64 SMs @ 2 CTAs/SM);
-    // B=2..16: 128-CTA 2-CTA/SM budget (100% resident inside 64-SM complementary Green Context).
-    int32_t eff_splits =
-        (desc->num_seqs == 1) ? (80 / desc->num_q_heads) : (128 / total_groups);
+    int32_t stream_sms = 0;
+    const OnecatStatus sm_st =
+        onecat::comm::query_stream_sm_count(target_dev, cu_stream, &stream_sms);
+    if (sm_st != ONECAT_OK) {
+      return sm_st;
+    }
+    // Cap CoopMerge grid at min(128, stream_sms * 2) CTAs (2 CTAs/SM):
+    // - <= 128 CTAs (B=1 <= 80) keeps graphs captured on full-device streams
+    //   100% resident when replayed on 64-SM complementary Green Contexts.
+    // - <= stream_sms * 2 prevents CoopMerge spin-barrier starvation when
+    //   launched directly on smaller Green Context streams (< 64 SMs).
+    const int32_t max_coop_ctas =
+        std::min<int32_t>(128, std::max<int32_t>(2, stream_sms * 2));
+    const int32_t b1_target_ctas = std::min<int32_t>(80, max_coop_ctas);
+    int32_t eff_splits = (desc->num_seqs == 1)
+                             ? (b1_target_ctas / desc->num_q_heads)
+                             : (max_coop_ctas / total_groups);
     if (eff_splits > kQsaDenseMaxSplits) eff_splits = kQsaDenseMaxSplits;
     if (eff_splits < 1) eff_splits = 1;
     const size_t total_u_elems =
@@ -1064,25 +1077,29 @@ OnecatStatus onecat_qsa_sparse_decode_gated(
     }
     if (meta_bytes + static_cast<size_t>(eff_splits) * per_split_bytes + 512u <=
         desc->workspace_bytes) {
-      static std::atomic<uint32_t> s_sparse_h1_mask{0u};
-      const uint32_t dev_bit =
-          (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-      if (dev_bit != 0u &&
-          (s_sparse_h1_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
-        // 64 KiB SMEM + 64 KiB L1 -> guarantees 2 CTAs/SM for CoopMerge (160
-        // resident CTAs) while maximizing L1 cache for KV reads!
-        const cudaError_t e0 = cudaFuncSetAttribute(
-            qsa_sparse_m8_h1_page16_tc_kernel<ONECAT_KV_FP16>,
-            cudaFuncAttributePreferredSharedMemoryCarveout, 66);
-        const cudaError_t e1 = cudaFuncSetAttribute(
-            qsa_sparse_m8_h1_page16_tc_kernel<ONECAT_KV_INT8_PER_TOKEN_HEAD>,
-            cudaFuncAttributePreferredSharedMemoryCarveout, 66);
-        const cudaError_t e2 = cudaFuncSetAttribute(
-            qsa_sparse_m8_h1_page16_tc_kernel<ONECAT_KV_FP8_E4M3>,
-            cudaFuncAttributePreferredSharedMemoryCarveout, 66);
-        if (e0 == cudaSuccess && e1 == cudaSuccess && e2 == cudaSuccess) {
-          s_sparse_h1_mask.fetch_or(dev_bit, std::memory_order_release);
-        }
+      static onecat::sm70::FuncAttrOnce fp16_carveout;
+      static onecat::sm70::FuncAttrOnce int8_carveout;
+      static onecat::sm70::FuncAttrOnce fp8_carveout;
+      // 64 KiB SMEM + 64 KiB L1 -> guarantees 2 CTAs/SM for CoopMerge while
+      // maximizing L1 cache for KV reads.
+      const OnecatStatus carveout_st =
+          (desc->kv_codec == ONECAT_KV_FP16)
+              ? fp16_carveout.ensure_carveout(
+                    reinterpret_cast<const void*>(
+                        qsa_sparse_m8_h1_page16_tc_kernel<ONECAT_KV_FP16>),
+                    target_dev, 66, "onecat_qsa_sparse_decode_gated(fp16)")
+          : (desc->kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD)
+              ? int8_carveout.ensure_carveout(
+                    reinterpret_cast<const void*>(
+                        qsa_sparse_m8_h1_page16_tc_kernel<
+                            ONECAT_KV_INT8_PER_TOKEN_HEAD>),
+                    target_dev, 66, "onecat_qsa_sparse_decode_gated(int8)")
+              : fp8_carveout.ensure_carveout(
+                    reinterpret_cast<const void*>(
+                        qsa_sparse_m8_h1_page16_tc_kernel<ONECAT_KV_FP8_E4M3>),
+                    target_dev, 66, "onecat_qsa_sparse_decode_gated(fp8)");
+      if (carveout_st != ONECAT_OK) {
+        return carveout_st;
       }
       auto* base = static_cast<uint8_t*>(desc->workspace);
       int32_t* u_pages = reinterpret_cast<int32_t*>(base);

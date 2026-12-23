@@ -34,7 +34,8 @@ impl Qwen4ExecView<'_> {
         let (ws_ptr, ws_bytes) = ws;
         let sh = self.shared;
         let sc = self.scratch;
-        if (max_q_len <= 8 || num_tokens <= 64)
+        if self.allow_global_bss_decode_kernels()
+            && (max_q_len <= 8 || num_tokens <= 64)
             && sh.qsa_indexer_heads == 4
             && sh.qsa_indexer_dim == 128
         {

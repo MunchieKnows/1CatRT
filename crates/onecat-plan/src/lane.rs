@@ -294,17 +294,16 @@ impl PrefillLanePlan {
                 plan.disable(format!(
                     "free VRAM ({post_weights_free_vram_bytes} B) below Qwen4 TP={tp} lane min ({min_required} B)"
                 ));
-            } else if config.tp_size == 4 && matches!(model_cfg.hidden_size, 2048 | 2560) {
-                // Qwen4/Flash-Next TP4 1-hop HyperConnection kernels launch 64 CTAs at 1 CTA/SM
-                // (H=2048) or 80 CTAs at 2 CTAs/SM (H=2560 -> needs >=40 SMs) with an intra-grid
-                // barrier, and QSA CoopMerge caps at 128 CTAs at 2 CTAs/SM.
-                // Guarantee >= 64 SMs on Main Decode's complementary Green Context partition so
-                // captured DFlash2/MTP decode graphs stay 100% simultaneously resident (e.g., 16/64
-                // SMs on V100-80SM, 44/64 on A100-108SM, 64/68 on H100-132SM).
-                const MIN_QWEN4_HC_MAIN_SMS: i32 = 64;
+            } else {
+                // Qwen4/Flash-Next QSA CoopMerge kernels launch 80..128 CTAs at 2 CTAs/SM
+                // inside captured decode/MTP/DFlash2 graphs (TP=1/2/4), and TP4 1-hop
+                // HyperConnection kernels launch 64..80 CTAs with an intra-grid barrier.
+                // Reserve >= 64 SMs on Main Decode's complementary Green Context so replayed
+                // graphs stay 100% resident (16/64 V100-80SM, 44/64 A100-108SM, 64/68 H100).
+                const MIN_QWEN4_MAIN_SMS: i32 = 64;
                 let (min_sm, step_sm) =
                     Self::sm_granularity(first_gpu.sm_major, first_gpu.sm_minor);
-                let max_lane_raw = plan.full_sms.saturating_sub(MIN_QWEN4_HC_MAIN_SMS);
+                let max_lane_raw = plan.full_sms.saturating_sub(MIN_QWEN4_MAIN_SMS);
                 let max_lane_aligned = if step_sm > 1 {
                     (max_lane_raw / step_sm) * step_sm
                 } else {
@@ -312,7 +311,7 @@ impl PrefillLanePlan {
                 };
                 if max_lane_aligned < min_sm {
                     plan.disable(format!(
-                        "insufficient SMs ({}) for 64-SM Qwen4 HC Main Decode + Prefill Lane split",
+                        "insufficient SMs ({}) for 64-SM Qwen4 Main Decode + Prefill Lane split",
                         plan.full_sms
                     ));
                 } else if plan.restricted_sms > max_lane_aligned {

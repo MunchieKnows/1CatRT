@@ -3,8 +3,8 @@
 // Zero getenv, regs <= 128, LOCAL == 0 on SM70.
 
 #include "qsa_common.cuh"
-
-#include <atomic>
+#include "../common/func_attr_once.hpp"
+#include "comm/nvlink_comm_common.cuh"
 
 namespace {
 
@@ -1234,39 +1234,39 @@ OnecatStatus onecat_qsa_dense_decode_g4_m8_fp16(
   const bool use_h1 =
       (num_seqs == 1 && num_seqs * num_q_heads <= kQsaDenseMaxGroups);
   {
-    static std::atomic<uint32_t> s_h1_carveout_mask{0u};
-    static std::atomic<uint32_t> s_g4_carveout_mask{0u};
-    const uint32_t dev_bit =
-        (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-    if (dev_bit != 0u) {
-      if (use_h1 &&
-          (s_h1_carveout_mask.load(std::memory_order_acquire) & dev_bit) ==
-              0u) {
-        if (cudaFuncSetAttribute(qsa_dense_h1_m8_w8_kernel,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout,
-                                 67) == cudaSuccess) {
-          s_h1_carveout_mask.fetch_or(dev_bit, std::memory_order_release);
-        }
-      } else if (!use_h1 &&
-                 (s_g4_carveout_mask.load(std::memory_order_acquire) &
-                  dev_bit) == 0u) {
-        if (cudaFuncSetAttribute(qsa_dense_g4_m8_w8_kernel,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout,
-                                 100) == cudaSuccess) {
-          s_g4_carveout_mask.fetch_or(dev_bit, std::memory_order_release);
-        }
-      }
+    static onecat::sm70::FuncAttrOnce h1_carveout;
+    static onecat::sm70::FuncAttrOnce g4_carveout;
+    const OnecatStatus carveout_st =
+        use_h1
+            ? h1_carveout.ensure_carveout(
+                  reinterpret_cast<const void*>(qsa_dense_h1_m8_w8_kernel),
+                  target_dev, 67, "onecat_qsa_dense_decode_g4_m8_fp16(h1)")
+            : g4_carveout.ensure_carveout(
+                  reinterpret_cast<const void*>(qsa_dense_g4_m8_w8_kernel),
+                  target_dev, 100, "onecat_qsa_dense_decode_g4_m8_fp16(g4)");
+    if (carveout_st != ONECAT_OK) {
+      return carveout_st;
     }
   }
+
+  int32_t stream_sms = 0;
+  const OnecatStatus sm_st =
+      onecat::comm::query_stream_sm_count(target_dev, cu_stream, &stream_sms);
+  if (sm_st != ONECAT_OK) {
+    return sm_st;
+  }
+  const int32_t max_coop_ctas =
+      std::min<int32_t>(128, std::max<int32_t>(2, stream_sms * 2));
 
   const int32_t groups =
       use_h1 ? (num_seqs * num_q_heads) : (num_seqs * num_g4);
   const int32_t rt_per_group = use_h1 ? 8 : kQsaDenseRT;
   int32_t eff_splits = kQsaDenseMaxSplits;
-  // Cap CoopMerge grid at 128 CTAs (64 SMs x 2 CTAs/SM) so captured Qwen4 decode
-  // graphs remain 100% simultaneously resident inside 64-SM complementary Green Contexts.
-  if (groups * eff_splits > 128) {
-    eff_splits = 128 / groups;
+  // Cap CoopMerge grid at min(128, stream_sms * 2) CTAs (2 CTAs/SM) so captured
+  // Qwen4 decode graphs stay 100% resident inside 64-SM complementary Green
+  // Contexts and direct launches on smaller Green Context streams never starve.
+  if (groups * eff_splits > max_coop_ctas) {
+    eff_splits = max_coop_ctas / groups;
     if (eff_splits < 1) eff_splits = 1;
   }
   const size_t per_split_bytes =

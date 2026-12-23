@@ -11,6 +11,8 @@ pub mod host_kv_budget;
 pub mod inkling2_layout;
 pub mod lane;
 mod lane_policy;
+#[cfg(test)]
+mod lane_tests;
 pub mod mistral5_config;
 pub mod model_config;
 pub mod plan;

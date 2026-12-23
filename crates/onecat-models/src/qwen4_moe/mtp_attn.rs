@@ -42,7 +42,11 @@ impl Qwen4ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<()> {
         let sh = self.shared;
-        if max_q_len <= 8 && sh.qsa_indexer_heads == 4 && sh.qsa_indexer_dim == 128 {
+        if self.allow_global_bss_decode_kernels()
+            && max_q_len <= 8
+            && sh.qsa_indexer_heads == 4
+            && sh.qsa_indexer_dim == 128
+        {
             self.run_qsa_gated_scorer_and_topk(
                 sess,
                 comm,
