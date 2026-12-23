@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result, bail};
 
+use crate::pixtral_preprocess::resize_rgb_bicubic;
 use crate::preprocess_decode::validate_image_dims;
 pub use crate::preprocess_decode::{
     MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, decode_base64_data_url, decode_image_bytes,
@@ -431,7 +432,7 @@ pub fn prepare_vision_batch(
             cfg.min_pixels,
             cfg.max_pixels,
         )?;
-        let resized = resize_rgb_bilinear(img, g.height, g.width)?;
+        let resized = resize_rgb_bicubic(img, g.height, g.width)?;
         let (gh, gw) = pack_rgb_patches(
             &resized,
             cfg.patch_size,
@@ -517,7 +518,7 @@ pub fn prepare_step_vision_batch(
                     expected_merged
                 );
             }
-            let resized = resize_rgb_bilinear(img, g.height, g.width)?;
+            let resized = resize_rgb_bicubic(img, g.height, g.width)?;
             pack_rgb_patches(
                 &resized,
                 cfg.patch_size,
