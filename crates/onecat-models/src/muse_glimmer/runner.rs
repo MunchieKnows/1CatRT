@@ -20,6 +20,17 @@ use crate::{
 use super::MuseGlimmerRank;
 use super::types::muse_glimmer_spec_widths_for_bucket;
 
+impl MuseGlimmerRank {
+    /// Standard steps and DFlash-2 share step_io.d_block_table. Even a single
+    /// ordinary tail token can replace row zero while another request is still
+    /// drafting. Its next differential upload must start from an empty shadow.
+    fn invalidate_dflash2_block_table(&mut self) {
+        if let Some(df) = &mut self.dflash2 {
+            df.invalidate_bt_cache();
+        }
+    }
+}
+
 impl ModelRunner for MuseGlimmerRank {
     fn prepare_step(
         &mut self,
@@ -28,6 +39,11 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
+        self.invalidate_dflash2_block_table();
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.reset_slots(&input.reset_state_slots);
+            swa.stage_step(input, stream)?;
+        }
         self.step_io.upload_step(input, |s| s, stream)
     }
 
@@ -37,14 +53,19 @@ impl ModelRunner for MuseGlimmerRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
-        self.step_io.prepare_decode_graph_capture(
+        self.invalidate_dflash2_block_table();
+        let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.shared.kv_arena.dummy_block,
             self.shared.kv_arena.block_size,
             0,
             self.shared.graph_max_kv_len,
             stream,
-        )
+        )?;
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.stage_graph_capture(bucket_size, dims.max_blocks_per_seq as usize, stream)?;
+        }
+        Ok(dims)
     }
 
     fn prepare_graph_replay(
@@ -55,6 +76,7 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         debug_assert!(input.is_pure_decode);
+        self.invalidate_dflash2_block_table();
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
@@ -63,7 +85,20 @@ impl ModelRunner for MuseGlimmerRank {
             0,
             |s| s,
             stream,
-        )
+        )?;
+        if let Some(ref mut swa) = self.swa_ring {
+            // GPU-only decode-ring chaining would advance the paged slot mapping without the
+            // host, leaving the SWA ring's slot mapping one step behind.
+            self.step_io.unregister_decode_ring();
+            swa.reset_slots(&input.reset_state_slots);
+            swa.stage_graph_replay(
+                input,
+                bucket_size,
+                self.step_io.max_blocks_per_seq_cap,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     fn forward_prepared(
@@ -159,9 +194,37 @@ impl ModelRunner for MuseGlimmerRank {
 
     #[inline]
     fn usable_gdn_slots(&self) -> usize {
-        match self.dflash2.as_ref() {
-            Some(d) => self.max_batch + 2 + d.max_batch() * (d.max_steps() + 1),
-            None => self.max_batch,
+        self.usable_state_slots
+    }
+
+    #[inline]
+    fn num_gdn_prefix_slots(&self) -> usize {
+        self.num_prefix_state_slots
+    }
+
+    #[inline]
+    fn gdn_prefix_slot_start(&self) -> i32 {
+        (self.usable_state_slots + 1) as i32
+    }
+
+    fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.validate_prefix_restores(copies)?;
+            swa.restore_prefix_tails(copies, None, stream)?;
+        }
+        Ok(())
+    }
+
+    fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.save_prefix_tails(copies, false, stream)?;
+        }
+        Ok(())
+    }
+
+    fn release_gdn_slots(&mut self, slots: &[i32]) {
+        if let Some(ref mut swa) = self.swa_ring {
+            swa.release_slots(slots);
         }
     }
 
