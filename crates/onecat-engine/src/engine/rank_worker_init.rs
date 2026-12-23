@@ -2,7 +2,7 @@
 // 1Cat-vLLM 2.0.0 — Rank Worker Initialization, Barrier-Safe Lockstep Graph Capture & L2 HiCache DMA.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
@@ -46,6 +46,7 @@ pub(super) struct RankCtx {
     pub(super) spec_batch_limit: Arc<AtomicUsize>,
     pub(super) graph_abort: Arc<AtomicBool>,
     pub(super) mtp_graph_abort: Arc<AtomicBool>,
+    pub(super) lockstep_failed_gen: Arc<AtomicU64>,
 }
 
 /// Returns `true` only when an L2 slot previously held a different `block_hash`, so re-evicting
@@ -258,6 +259,33 @@ pub(super) struct ActiveRankState {
     /// Stage 2 (wide verification): widths whose verify+sync graphs captured for suffix
     /// rounds (no draft graph — `upload_external_drafts` replaces it at execute time).
     pub(super) suffix_capture_ks: Vec<usize>,
+    pub(super) lockstep_gen: u64,
+}
+
+/// Resolves the sorted-descending discrete draft widths (`1..=max_k`) eligible for CUDA Graph
+/// capture. Track A (`spec_dynamic == false`) captures ONLY `[max_k]`; Track B (`spec_dynamic ==
+/// true`) captures every legal width advertised by `ModelRunner::spec_capture_widths()`.
+pub(super) fn resolve_spec_capture_widths(
+    max_k: usize,
+    spec_dynamic: bool,
+    runner_widths: Vec<usize>,
+) -> Vec<usize> {
+    if max_k == 0 {
+        return Vec::new();
+    }
+    if !spec_dynamic {
+        return vec![max_k];
+    }
+    let mut widths: Vec<usize> = runner_widths
+        .into_iter()
+        .filter(|&k| (1..=max_k).contains(&k))
+        .collect();
+    if widths.is_empty() {
+        widths.push(max_k);
+    }
+    widths.sort_unstable_by(|a, b| b.cmp(a));
+    widths.dedup();
+    widths
 }
 
 pub(super) fn query_used_vram(device_id: i32) -> u64 {
@@ -769,6 +797,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         captured_mtp_tiers,
         failed_mtp_tiers,
         suffix_capture_ks,
+        lockstep_gen: 0,
     };
     Ok((state, report))
 }
