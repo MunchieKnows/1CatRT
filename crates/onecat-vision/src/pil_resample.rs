@@ -29,6 +29,7 @@ pub(crate) fn fill_rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &m
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 enum Filter {
     Bicubic,
     Lanczos,
@@ -131,6 +132,7 @@ fn clip8(ss: i32) -> u8 {
 }
 
 /// Pillow's `Image.resize(..., Image.LANCZOS)` for 8-bit RGB, bit for bit.
+#[allow(dead_code)]
 pub fn pil_lanczos_rgb(
     src: &[u8],
     in_w: usize,

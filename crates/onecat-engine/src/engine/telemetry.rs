@@ -694,12 +694,8 @@ impl SpecGpuTimingSummary {
         let mut lane_overlap_samples = 0usize;
 
         for s in samples {
-            if s.fused_super_graph {
-                fused_samples += 1;
-            }
-            if s.overlapped_with_lane {
-                lane_overlap_samples += 1;
-            }
+            fused_samples += usize::from(s.fused_super_graph);
+            lane_overlap_samples += usize::from(s.overlapped_with_lane);
             if s.total_gpu_us.is_finite() && s.total_gpu_us >= 0.0 {
                 round_ms.push(s.total_gpu_us as f64 / 1000.0);
             }
@@ -740,9 +736,7 @@ impl SpecGpuTimingSummary {
         }
     }
 
-    /// Aggregates ONLY clean full-width speculative rounds (`active_batch >= min_batch`, matching
-    /// optional `expected_k`, zero in-flight lane overlap, zero budget/EOS truncation) directly at
-    /// the per-round sample source (RSI-0049 steady-state filter).
+    /// Aggregates clean full-width spec rounds (`active_batch >= min_batch`, no overlap/trim).
     pub fn from_clean_full_width_samples(
         samples: &[SpecGpuTimingSample],
         min_batch: usize,
@@ -762,7 +756,7 @@ impl SpecGpuTimingSummary {
     }
 }
 
-/// Fallback per-rank whole-round CUDA Event pair for speculative runners without internal split events.
+/// Fallback per-rank whole-round CUDA Event pair for spec runners without internal split events.
 #[derive(Default)]
 pub(super) struct RankGpuTimer {
     events: Option<(Event, Event)>,
@@ -771,22 +765,22 @@ pub(super) struct RankGpuTimer {
 
 impl RankGpuTimer {
     pub(super) fn mark_start(&mut self, sess: &Session, stream: OnecatStream) -> Result<()> {
-        if self.events.is_none() {
-            self.events = Some((Event::new(sess, true)?, Event::new(sess, true)?));
-        }
+        let (start, _) = match self.events.as_ref() {
+            Some(pair) => pair,
+            None => self
+                .events
+                .insert((Event::new(sess, true)?, Event::new(sess, true)?)),
+        };
         self.armed = false;
-        if let Some((ref start, _)) = self.events {
-            start.record(stream)?;
-            self.armed = true;
-        }
+        start.record(stream)?;
+        self.armed = true;
         Ok(())
     }
 
     pub(super) fn finish_fallback(&mut self, stream: OnecatStream) -> Option<SpecGpuTiming> {
-        if !self.armed {
+        if !std::mem::take(&mut self.armed) {
             return None;
         }
-        self.armed = false;
         let (start, end) = self.events.as_ref()?;
         end.record(stream).ok()?;
         end.sync().ok()?;

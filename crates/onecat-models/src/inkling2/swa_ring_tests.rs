@@ -351,7 +351,9 @@ fn release_of_uncommitted_verify_candidate_frees_the_pre_round_ring_gpu() -> Res
             out_state_slots: cands.clone(),
             mtp_seq_slots: vec![0],
             materialize_logits: false,
+            sampled_topk_only: false,
             rope_pos_deltas: Vec::new(),
+            external_drafts: Vec::new(),
             draft_sampling: Vec::new(),
         };
         let _ = mgr.stage_mtp_verify(&round, 1, 128, stream)?;

@@ -40,7 +40,7 @@ struct VisionProbeTensor {
 /// Checks `rank0.1cw` manifest for packed ViT weights (`visual.patch_embed.proj.weight` or
 /// `model.visual.patch_embed.proj.weight`). Returns `None` when no valid `rank0.1cw` is present.
 fn pack_has_vision_weights(pack_dir: &Path) -> Option<bool> {
-    if crate::vision_disabled_by_env() {
+    if !crate::vision_switch::vision_switched_on() {
         return Some(false);
     }
     if pack_dir.as_os_str().is_empty() {
@@ -309,8 +309,12 @@ pub(crate) fn evaluate_qwen4_single(
                 .and_then(|p| p.df_kv_geom)
                 .unwrap_or((5, model_cfg.num_key_value_heads, 128));
             let df_local_kv = (df_kv_total / config.tp_size.max(1)).max(1) as u64;
-            let df_ring_fp16_bytes =
-                (df_layers as u64) * 2 * (config.block_size as u64) * df_local_kv * (df_hd as u64) * 2;
+            let df_ring_fp16_bytes = (df_layers as u64)
+                * 2
+                * (config.block_size as u64)
+                * df_local_kv
+                * (df_hd as u64)
+                * 2;
             let ctx_for_tbl = if config.max_context > 0 {
                 config.max_context
             } else if model_cfg.max_position_embeddings > 0 {
@@ -494,7 +498,7 @@ fn estimate_qwen4_weights_bytes(
     } else {
         0.0
     };
-    let vision_bytes = if !crate::vision_disabled_by_env()
+    let vision_bytes = if crate::vision_switch::vision_switched_on()
         && (model_cfg.num_experts >= 512 || model_cfg.has_qsa_layers())
         && model_cfg.architecture.contains("ConditionalGeneration")
     {
@@ -717,12 +721,17 @@ mod tests {
         let vlm = qwen4_35b_model("Qwen4MoeForConditionalGeneration");
         let text = qwen4_35b_model("Qwen4MoeForCausalLM");
 
+        let lane = LanePolicy {
+            nvlink_full_mesh: true,
+            compact: false,
+        };
         let eval_vlm = evaluate_qwen4_single(
             &cfg,
             &vlm,
             &gpu,
-            true,
+            lane,
             (SpecAccelPolicy::DFlash2Parallel, 7),
+            crate::DEFAULT_PREFIX_STATE_VRAM_RATIO,
             2,
             4096,
             gpu.total_vram_bytes,
@@ -733,8 +742,9 @@ mod tests {
             &cfg,
             &text,
             &gpu,
-            true,
+            lane,
             (SpecAccelPolicy::DFlash2Parallel, 7),
+            crate::DEFAULT_PREFIX_STATE_VRAM_RATIO,
             2,
             4096,
             gpu.total_vram_bytes,
@@ -755,12 +765,26 @@ mod tests {
         );
         // 3. Spacious 32GB DFlash2 + wide-suffix reserves 512 MiB graph headroom (including C=4,
         //    +176 MiB over tight C=4's 336 MiB and +80 MiB over tight C=8+'s 432 MiB).
-        let scratch_spacious_c4 = estimate_qwen4_scratch_bytes(
-            &cfg, &text, 2, 4096, 4, 7, 64, false, true, false, true, 10, 30, None,
-        );
-        let scratch_tight_c4 = estimate_qwen4_scratch_bytes(
-            &cfg, &text, 2, 4096, 4, 7, 64, false, true, false, false, 10, 30, None,
-        );
-        assert_eq!(scratch_spacious_c4 - scratch_tight_c4, 176 * MIB);
+        let scratch_c4 = |spacious| {
+            estimate_qwen4_scratch_bytes(
+                &cfg,
+                &text,
+                2,
+                true,
+                gpu.total_vram_bytes,
+                4096,
+                4,
+                7,
+                64,
+                false,
+                true,
+                false,
+                spacious,
+                10,
+                30,
+                None,
+            )
+        };
+        assert_eq!(scratch_c4(true) - scratch_c4(false), 176 * MIB);
     }
 }

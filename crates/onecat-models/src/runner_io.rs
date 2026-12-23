@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Step, Speculative Round, Prefill Lane & LoRA IO Descriptors.
 
@@ -131,6 +131,10 @@ pub struct MtpRoundInput {
     /// When `true`, materialize exact `[num_seqs * (K + 1), local_vocab]` FP16 target verify
     /// logits into `runner.logits_ptr()` instead of running greedy-only quantized LM-head argmax.
     pub materialize_logits: bool,
+    /// Every row samples among its 32 best tokens at most, with unmodified logits. A runner may then
+    /// leave the logits out: the worker asks for [`ModelRunner::sampled_topk`] and, if it needs
+    /// them after all, for [`ModelRunner::materialize_round_logits`].
+    pub sampled_topk_only: bool,
     /// Optional per-sequence 1D M-RoPE position delta (`rope_pos = base_kv_len + delta + offset`)
     /// for multimodal speculative draft & verify rounds. Empty when all deltas are 0.
     pub rope_pos_deltas: Vec<i32>,

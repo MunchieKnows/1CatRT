@@ -2,6 +2,11 @@
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::super::rank_worker_init::{
+    ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
+};
+use super::super::submit::build_ngram_seed_step;
+use super::super::types::StepDispatch;
 use anyhow::{Result, bail};
 use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
@@ -10,11 +15,6 @@ use onecat_models::{
 };
 use onecat_ops::OnecatStream;
 use onecat_plan::SpecAccelPolicy;
-use super::super::rank_worker_init::{
-    ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
-};
-use super::super::submit::build_ngram_seed_step;
-use super::super::types::StepDispatch;
 
 /// Runs a potentially driver-synchronizing operation (e.g. `cudaMalloc`, `cudaFree`,
 /// `cudaMallocHost`, `cudaFreeHost`) in TP lockstep so no rank takes `libcuda`'s process-global

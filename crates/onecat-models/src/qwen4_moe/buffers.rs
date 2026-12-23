@@ -18,13 +18,10 @@ use super::Qwen4MoeRank;
 use super::tiered_kv::alloc_qwen4_kv_arena_and_tiered;
 use super::types::{MoeExpertFormat, MoeOrDenseMlp, Qwen4Layer};
 
-/// Scratch VRAM reserved for lazy-allocated `VisionWorkspace` (up to `5120` GELU ViT patches =
-/// ~207 MiB) when multimodal `visual.*` weights are present in the `.1cw` arena.
+/// Scratch VRAM reserved for lazy `VisionWorkspace` (up to `5120` ViT patches) when `visual.*` exists.
 const VISION_WORKSPACE_RESERVE_BYTES: usize = 224 * 1024 * 1024;
 
-/// Computes the exact minimum workspace bytes required for in-place load-time MoE weight
-/// prepacking (NVFP4 QPN2 and/or FP8 block-128 QPN8) so `d_workspace` is sized BEFORE KV
-/// budgeting and completely decoupled from `prefill_chunk`.
+/// Minimum workspace bytes for load-time MoE weight prepacking (NVFP4 QPN2 / FP8 block-128 QPN8).
 pub(super) fn required_moe_prepack_workspace_bytes(
     num_experts: usize,
     hidden_size: usize,
@@ -73,34 +70,18 @@ pub(super) fn detect_moe_prepack_workspace_bytes(
     moe_inter_local: usize,
 ) -> usize {
     let has_nvfp4 = layers.iter().any(|l| {
-        matches!(
-            &l.mlp,
-            MoeOrDenseMlp::Moe(m)
-                if matches!(
-                    m.format,
-                    MoeExpertFormat::Nvfp4 {
-                        layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
-                        ..
-                    }
-                )
-        )
+        matches!(&l.mlp, MoeOrDenseMlp::Moe(m) if matches!(
+            m.format, MoeExpertFormat::Nvfp4 { layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW, .. }
+        ))
     });
     let has_fp8 = layers.iter().any(|l| {
-        matches!(
-            &l.mlp,
-            MoeOrDenseMlp::Moe(m)
-                if matches!(
-                    m.format,
-                    MoeExpertFormat::Fp8Block {
-                        layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32,
-                        block_n: 128,
-                        block_k: 128,
-                        w13_scales,
-                        w2_scales,
-                        ..
-                    } if !w13_scales.is_null() && !w2_scales.is_null()
-                )
-        )
+        matches!(&l.mlp, MoeOrDenseMlp::Moe(m) if matches!(
+            m.format,
+            MoeExpertFormat::Fp8Block {
+                layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32,
+                block_n: 128, block_k: 128, w13_scales, w2_scales, ..
+            } if !w13_scales.is_null() && !w2_scales.is_null()
+        ))
     });
     required_moe_prepack_workspace_bytes(
         num_experts,
@@ -515,22 +496,23 @@ pub(super) fn alloc_kv_and_gdn_caches(
     let dcp_size = plan.dcp_size.max(1);
     let dcp_rank = plan.dcp_rank(rank);
     let df_kv_codec = effective_df_kv_codec(plan.kv_codec);
-    let mut df_kv_per_block = if let Some(meta) = df_meta_early {
-        let df_num_layers = meta[0] as usize;
-        let df_kv_heads_total = meta[4] as usize;
-        let df_head_dim = meta[5] as usize;
-        let df_local_kv = (df_kv_heads_total / tp_size).max(1);
-        let df_data_per_block =
-            ((block_size as usize) * df_local_kv * df_head_dim * df_kv_codec.bytes_per_elem_x2())
-                / 2;
-        let df_scale_per_block = if df_kv_codec.has_scales() {
-            (block_size as usize) * df_local_kv * std::mem::size_of::<f32>()
+    let (mut df_kv_per_block, df_ring_per_block) = if let Some(meta) = df_meta_early {
+        let df_layers = meta[0] as usize;
+        let df_local_kv = ((meta[4] as usize) / tp_size).max(1);
+        let df_hd = meta[5] as usize;
+        let bs = block_size as usize;
+        let data = (bs * df_local_kv * df_hd * df_kv_codec.bytes_per_elem_x2()) / 2;
+        let scale = if df_kv_codec.has_scales() {
+            bs * df_local_kv * std::mem::size_of::<f32>()
         } else {
             0
         };
-        df_num_layers * 2 * (df_data_per_block + df_scale_per_block)
+        (
+            df_layers * 2 * (data + scale),
+            df_layers * 2 * bs * df_local_kv * df_hd * 2,
+        )
     } else {
-        0
+        (0, 0)
     };
 
     let foreign_engram_reserve_bytes = super::foreign_engram::foreign_engram_vram_reserve_bytes(
@@ -599,15 +581,6 @@ pub(super) fn alloc_kv_and_gdn_caches(
     // Decouple DFlash2's 2048-token sliding window into its own FP16 ring (compatible with
     // both Main Path and Same-GPU Mini-PD PrefillLane, restoring Volta HMMA884 draft attention
     // and fused 5-layer MTP_SYNC even under `--kv-codec int8` while expanding main KV capacity).
-    let df_ring_per_block = if let Some(meta) = df_meta_early {
-        let df_num_layers = meta[0] as usize;
-        let df_kv_heads_total = meta[4] as usize;
-        let df_head_dim = meta[5] as usize;
-        let df_local_kv = (df_kv_heads_total / tp_size).max(1);
-        df_num_layers * 2 * (block_size as usize) * df_local_kv * df_head_dim * 2
-    } else {
-        0
-    };
     let df_ring = df_meta_early
         .and_then(|m| {
             if plan.pp_size != 1 || !has_qsa_indexer || num_gdn_layers == 0 {
@@ -636,8 +609,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         });
     if let Some(r) = df_ring {
         let table_bytes = spec_rbuf_nmax * (plan.max_context.div_ceil(block_size as usize) + 1) * 4;
-        let reserved =
-            r.blocks() * df_ring_per_block + table_bytes + max_step_tokens * 4 + 65536;
+        let reserved = r.blocks() * df_ring_per_block + table_bytes + max_step_tokens * 4 + 65536;
         budget.avail_kv_bytes = budget.avail_kv_bytes.saturating_sub(reserved);
         budget.total_per_block -= df_kv_per_block;
         df_kv_per_block = 0; // Fixed-size sliding ring does not scale with virtual KV blocks.

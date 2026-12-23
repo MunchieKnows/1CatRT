@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Shared GPU-Graph-Native Tiered Host KV Block (`TieredKvShared` + `TieredKvLaneScratch`).
 //

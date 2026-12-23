@@ -23,32 +23,6 @@ use super::rank_worker_init::{
     ActiveRankState, RankCtx, capture_mtp_bucket_lockstep, capture_mtp_phase,
 };
 
-/// Resolves the sorted-descending discrete draft widths (`1..=max_k`) eligible for CUDA Graph
-/// capture. Track A (`spec_dynamic == false`) captures ONLY `[max_k]`; Track B (`spec_dynamic ==
-/// true`) captures every legal width advertised by `ModelRunner::spec_capture_widths()`.
-pub(super) fn resolve_spec_capture_widths(
-    max_k: usize,
-    spec_dynamic: bool,
-    runner_widths: Vec<usize>,
-) -> Vec<usize> {
-    if max_k == 0 {
-        return Vec::new();
-    }
-    if !spec_dynamic {
-        return vec![max_k];
-    }
-    let mut widths: Vec<usize> = runner_widths
-        .into_iter()
-        .filter(|&k| (1..=max_k).contains(&k))
-        .collect();
-    if widths.is_empty() {
-        widths.push(max_k);
-    }
-    widths.sort_unstable_by(|a, b| b.cmp(a));
-    widths.dedup();
-    widths
-}
-
 /// A wide suffix tier is captured only where its verify width keeps the round's total tokens
 /// within the model drafter's own verify budget (`mtp_max_b * (max_k + 1)`): every M-generic
 /// decode/verify kernel then runs at token counts the K <= max_k rounds already exercise, and
@@ -263,19 +237,21 @@ pub(super) fn ensure_spec_graphs(
             },
         ))
         || (k_wide && st.suffix_capture_ks.contains(&k));
-    let overflow = st.runner.kv_overflow_active();
+    let overflow = st.runner.tiered_kv_overflow_active();
     let key_bit = if overflow {
         TIERED_OVERFLOW_GRAPH_BIT
     } else {
         0
     };
     let already_captured = if overflow {
-        st.captured_overflow_mtp_tiers.contains(&(bucket.unwrap_or(0), k))
+        st.captured_overflow_mtp_tiers
+            .contains(&(bucket.unwrap_or(0), k))
     } else {
         st.captured_mtp_tiers.contains(&(bucket.unwrap_or(0), k))
     };
     let already_failed = if overflow {
-        st.failed_overflow_mtp_tiers.contains(&(bucket.unwrap_or(0), k))
+        st.failed_overflow_mtp_tiers
+            .contains(&(bucket.unwrap_or(0), k))
     } else {
         st.failed_mtp_tiers.contains(&(bucket.unwrap_or(0), k))
     };
@@ -304,7 +280,8 @@ pub(super) fn ensure_spec_graphs(
                 bucket,
                 k,
                 max_k,
-                overflow,
+                key_bit,
+                false,
                 stream,
             )?
         };
@@ -343,7 +320,7 @@ pub(super) fn ensure_spec_graphs(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_spec_capture_widths, resolve_wide_suffix_tiers};
+    use super::resolve_wide_suffix_tiers;
 
     #[test]
     fn wide_tiers_stay_within_the_drafter_verify_token_budget() {
@@ -367,19 +344,5 @@ mod tests {
         assert_eq!(resolve_wide_suffix_tiers(4), vec![15, 11]);
         assert_eq!(resolve_wide_suffix_tiers(11), vec![15]);
         assert!(resolve_wide_suffix_tiers(15).is_empty());
-    }
-
-    #[test]
-    fn resolve_spec_capture_widths_respects_track_a_and_sanitizes_track_b() {
-        assert!(resolve_spec_capture_widths(0, true, vec![7, 3, 1]).is_empty());
-        assert_eq!(
-            resolve_spec_capture_widths(7, false, vec![7, 3, 1]),
-            vec![7]
-        );
-        assert_eq!(
-            resolve_spec_capture_widths(7, true, vec![1, 7, 3, 3, 0, 9]),
-            vec![7, 3, 1]
-        );
-        assert_eq!(resolve_spec_capture_widths(4, true, vec![]), vec![4]);
     }
 }

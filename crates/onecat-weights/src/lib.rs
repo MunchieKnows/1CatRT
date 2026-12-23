@@ -31,7 +31,6 @@ mod pack_mistral5_layers;
 mod pack_mistral5_moe;
 mod pack_mistral5_vision;
 pub mod pack_muse_glimmer;
-pub mod pack_muse_glimmer_vision;
 pub mod pack_ops;
 pub mod pack_qwen4;
 mod pack_qwen4_aux;

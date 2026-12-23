@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Unified 4-Codec Host KV & HiCache Capacity Planner (pure Rust, zero FFI).
 //

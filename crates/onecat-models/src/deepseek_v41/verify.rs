@@ -6,8 +6,7 @@ use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatMlaDcpInt8AttnDesc,
-    OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatStream, Session,
 };
 
 use crate::blocks::require_comm;
@@ -213,42 +212,6 @@ impl DeepseekV41Rank {
         }
         ops_mem::event_record(done_event, dma_stream)?;
         Ok(off)
-    }
-
-    pub(super) fn warmup_dcp_p2p(
-        &self,
-        sess: &Session,
-        dcp_comm: &Comm,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        ops_mla::attn_mla_ring_prep_dcp_ag_fp16(
-            dcp_comm,
-            &onecat_ops::OnecatMlaRingPrepDesc {
-                num_tokens: 0,
-                ..Default::default()
-            },
-            DeviceMutPtr::null(),
-            stream,
-        )?;
-        for out_ptr in [
-            self.d_dcp_o_lse_recv.as_mut_ptr(),
-            self.d_workspace.as_mut_ptr(),
-        ] {
-            if !out_ptr.is_null() {
-                ops_mla::attn_mla_dcp_int8_p2p(
-                    sess,
-                    dcp_comm,
-                    &OnecatMlaDcpInt8AttnDesc {
-                        q_fp16: self.d_q_full.as_ptr(),
-                        out_local_fp16: out_ptr,
-                        num_tokens: 0,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
-            }
-        }
-        Ok(())
     }
 
     /// Prepares fixed-shape `(batch_size, batch_size * verify_k)` dummy metadata for capturing

@@ -7,6 +7,7 @@ use std::ptr;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
+use onecat_ops::mla as ops_mla;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
@@ -713,12 +714,6 @@ impl ModelRunner for DeepseekV41Rank {
                     )?;
                 }
             }
-        }
-        if self.dcp_size == 4
-            && let Some(dcp_comm) = self.dcp_comm.as_ref().or(comm)
-            && dcp_comm.has_nvlink_p2p()
-        {
-            self.warmup_dcp_p2p(sess, dcp_comm, stream)?;
         }
         Ok(())
     }

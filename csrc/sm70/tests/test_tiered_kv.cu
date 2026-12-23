@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Deterministic SM70 CTest for Unified Tiered Host KV & Page-First Batched HiCache:
 //   1. page_first pack/unpack roundtrip across all 4 codecs (FP16/FP8/INT8/TQ4-NC) + DCP skip

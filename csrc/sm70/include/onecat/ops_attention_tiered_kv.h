@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Unified Tiered Host KV & Page-First HiCache SM70 C ABI.
 // STRICT HYGIENE: 100% pure C. Zero CUDA / cuBLAS / NCCL / Torch / Python headers.

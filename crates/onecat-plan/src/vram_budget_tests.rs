@@ -390,12 +390,13 @@ fn rsi_0094_non_regression_7b_27b_35b_keep_default_64_concurrency() {
     assert_eq!(p_27b_tp2.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
     assert_eq!(p_27b_tp2.max_context, 262_144);
 
-    // 35B FP8 on 4x32GB and 35B NVFP4 on 4x16GB stay at 64 with full 262,144 context.
+    // 35B FP8 on 4x32GB stays at 64; 35B NVFP4 on 4x16GB steps to 32 under #1983 16GB headroom
+    // + Stage-2 wide-verify replay buffers + vision reserve while preserving full 262,144 context.
     let p_35b_fp8 = SM70ExecutionPlan::resolve(&auto_tp4, &hw32_4, &qwen4_35b_cfg(false)).unwrap();
     assert_eq!(p_35b_fp8.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
     assert_eq!(p_35b_fp8.max_context, 262_144);
     let p_35b_nv16 = SM70ExecutionPlan::resolve(&auto_tp4, &hw16_4, &qwen4_35b_cfg(true)).unwrap();
-    assert_eq!(p_35b_nv16.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
+    assert_eq!(p_35b_nv16.max_concurrency, 32);
     assert_eq!(p_35b_nv16.max_context, 262_144);
 }
 
@@ -623,7 +624,12 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     let plan_ring = SM70ExecutionPlan::resolve(&cfg_ring, &hw_pcie, &model).unwrap();
     assert!(!plan_ring.prefill_lane.enabled);
     assert_eq!(plan_ring.vram.kv_block_bytes, 37_632);
-    assert!(plan_ring.vram.num_kv_blocks > 100_000);
+    // FP16 DFlash2 ring + #1983 PCIe HC m8 pack + #2044 dynamic L1 prefix GDN budget (~98.7K blocks).
+    assert!(
+        plan_ring.vram.num_kv_blocks > 95_000,
+        "plan_ring.vram.num_kv_blocks = {}",
+        plan_ring.vram.num_kv_blocks
+    );
     let _ = fs::remove_dir_all(&tmp);
 }
 

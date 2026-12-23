@@ -597,7 +597,11 @@ impl Qwen4ExecView<'_> {
                 && sh.qsa_indexer_heads == 4
                 && sh.qsa_indexer_dim == 128
             {
-                let budget = if can_g4_dense { sh.qsa_indexer_budget } else { 0 };
+                let budget = if can_g4_dense {
+                    sh.qsa_indexer_budget
+                } else {
+                    0
+                };
                 self.run_qsa_gated_scorer_and_topk(
                     sess,
                     comm,
@@ -660,12 +664,7 @@ impl Qwen4ExecView<'_> {
                     gate_fused = gf;
                 } else {
                     sparse_desc.block_table = resolve_bt(true)?.as_typed_ptr::<i32>();
-                    ops_attn::qsa_sparse_prefill_union_d256(
-                        sess,
-                        &sparse_desc,
-                        gate_ptr,
-                        stream,
-                    )?;
+                    ops_attn::qsa_sparse_prefill_union_d256(sess, &sparse_desc, gate_ptr, stream)?;
                     gate_fused = true;
                 }
             } else {

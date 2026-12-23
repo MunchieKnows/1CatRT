@@ -782,24 +782,18 @@ fn execute_rank_step(
             stream_sync(stream)?;
         }
         if ctx.rank == 0 {
-            Ok(WorkerResult::Tokens {
+            return Ok(WorkerResult::Tokens {
                 tokens: host_tokens,
                 logprobs: step_logprobs,
                 lookahead_launched: false,
-            })
-        } else {
-            Ok(WorkerResult::Tokens {
-                tokens: Vec::new(),
-                logprobs: None,
-                lookahead_launched: false,
-            })
+            });
         }
     } else {
         stream_sync(stream)?;
-        Ok(WorkerResult::Tokens {
-            tokens: Vec::new(),
-            logprobs: None,
-            lookahead_launched: false,
-        })
     }
+    Ok(WorkerResult::Tokens {
+        tokens: Vec::new(),
+        logprobs: None,
+        lookahead_launched: false,
+    })
 }

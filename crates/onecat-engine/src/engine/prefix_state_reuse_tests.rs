@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Prefix reuse for families whose per-sequence state lives outside the KV blocks: the same prompt
 // must reach the same state with and without a prefix-cache hit, also with 0 snapshot slots.
