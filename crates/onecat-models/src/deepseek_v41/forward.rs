@@ -7,12 +7,11 @@ use std::ptr;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
-use onecat_ops::mla as ops_mla;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatMlaDcpInt8AttnDesc,
-    OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatHcCollapseExpandDesc,
+    OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -652,6 +651,31 @@ impl ModelRunner for DeepseekV41Rank {
         self.copy_prefix_state_slots(copies, stream)
     }
 
+    #[inline]
+    fn gdn_host_bytes_per_slot(&self) -> usize {
+        self.prefix_state_host_bytes_per_slot()
+    }
+
+    fn evict_gdn_slot_to_host_async(
+        &self,
+        slot: usize,
+        dst_host_buf: HostMutPtr,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.evict_prefix_state_slot_to_host_async(slot, dst_host_buf, dma_stream, done_event)
+    }
+
+    fn prefetch_gdn_slot_from_host_async(
+        &self,
+        src_host_buf: HostPtr,
+        slot: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        self.prefetch_prefix_state_slot_from_host_async(src_host_buf, slot, dma_stream, done_event)
+    }
+
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
         Some(&self.accel)
     }
@@ -689,6 +713,12 @@ impl ModelRunner for DeepseekV41Rank {
                     )?;
                 }
             }
+        }
+        if self.dcp_size == 4
+            && let Some(dcp_comm) = self.dcp_comm.as_ref().or(comm)
+            && dcp_comm.has_nvlink_p2p()
+        {
+            self.warmup_dcp_p2p(sess, dcp_comm, stream)?;
         }
         Ok(())
     }

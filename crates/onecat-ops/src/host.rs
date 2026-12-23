@@ -684,6 +684,89 @@ pub fn prefetch_t0(slice: &[u8], offset: usize) {
     onecat_sys::os::prefetch_read_t0(slice, offset);
 }
 
+/// Sets the calling thread's NUMA allocation policy to `MPOL_INTERLEAVE` across all online nodes.
+#[inline]
+pub fn set_thread_numa_interleave() -> bool {
+    onecat_sys::os::set_thread_numa_interleave()
+}
+
+/// Restores the calling thread's NUMA allocation policy to `MPOL_DEFAULT`.
+#[inline]
+pub fn reset_thread_numa_policy() {
+    onecat_sys::os::reset_thread_numa_policy();
+}
+
+pub use onecat_sys::os::CpuDmaLatencyGuard;
+
+/// Best-effort Linux `SO_BUSY_POLL` hint (microseconds) on a TCP socket.
+#[inline]
+pub fn set_tcp_busy_poll(stream: &std::net::TcpStream, usecs: i32) -> bool {
+    onecat_sys::os::set_tcp_busy_poll(stream, usecs)
+}
+
+/// Parses `/proc/meminfo` `MemAvailable:` (in KiB) into bytes.
+#[inline]
+pub(crate) fn parse_meminfo_available_bytes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Parses a cgroup v2 (`memory.max` + `memory.current`) or v1 (`memory.limit_in_bytes` +
+/// `memory.usage_in_bytes`) remaining-RAM pair, ignoring `"max"` or sentinel limits >= 1 PiB.
+#[inline]
+pub(crate) fn parse_cgroup_available_bytes(limit_raw: &str, current_raw: &str) -> Option<u64> {
+    const MAX_REAL_LIMIT: u64 = 1u64 << 50; // 1 PiB sentinel filter for unlimited cgroups
+    let limit_str = limit_raw.trim();
+    if limit_str.is_empty() || limit_str == "max" {
+        return None;
+    }
+    let limit: u64 = limit_str.parse().ok()?;
+    if limit == 0 || limit >= MAX_REAL_LIMIT {
+        return None;
+    }
+    let current: u64 = current_raw.trim().parse().ok()?;
+    Some(limit.saturating_sub(current))
+}
+
+/// Detects container-aware available host RAM in bytes on Linux (`min(MemAvailable, cgroup_avail)`).
+/// Returns `None` on non-Linux hosts or if procfs/sysfs cannot be read.
+pub fn available_host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| parse_meminfo_available_bytes(&s));
+        let cg_v2 = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .zip(std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok())
+            .and_then(|(lim, cur)| parse_cgroup_available_bytes(&lim, &cur));
+        let cg_v1 = if cg_v2.is_none() {
+            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .ok()
+                .zip(std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes").ok())
+                .and_then(|(lim, cur)| parse_cgroup_available_bytes(&lim, &cur))
+        } else {
+            None
+        };
+        let cg_avail = cg_v2.or(cg_v1);
+        match (proc_avail, cg_avail) {
+            (Some(p), Some(c)) => Some(p.min(c)),
+            (Some(p), None) => Some(p),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Fast 8x-unrolled byte-to-u16 LUT decode (`dst[i] = lut[src[i]]`) with zero bounds checks in the hot loop.
 #[inline(always)]
 pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
@@ -705,94 +788,5 @@ pub fn decode_fp8_row_lut(src: &[u8], dst: &mut [u16], lut: &[u16; 256]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_numa_online_mask_handles_ranges_lists_and_invalid() {
-        assert_eq!(parse_numa_online_mask("0\n"), Some(0b1));
-        assert_eq!(parse_numa_online_mask("0-1\n"), Some(0b11));
-        assert_eq!(parse_numa_online_mask("0,2-3\n"), Some(0b1101));
-        assert_eq!(parse_numa_online_mask(""), None);
-        assert_eq!(parse_numa_online_mask("3-1"), None);
-        assert_eq!(parse_numa_online_mask("abc"), None);
-    }
-
-    #[test]
-    fn mmap_is_range_resident_bounds_and_touched_pages() {
-        let path = std::env::temp_dir().join(format!(
-            "onecat_host_mincore_test_{}.bin",
-            std::process::id()
-        ));
-        let data = vec![0x3Cu8; 16 * 1024];
-        std::fs::write(&path, &data).unwrap();
-        let mmap = MmapReadOnly::open_random(&path).unwrap();
-        assert!(mmap.is_range_resident(0, 0));
-        assert!(!mmap.is_range_resident(data.len(), 4096));
-        let sum: usize = mmap
-            .as_slice()
-            .iter()
-            .step_by(4096)
-            .map(|&b| b as usize)
-            .sum();
-        assert!(sum > 0);
-        #[cfg(target_os = "linux")]
-        assert!(mmap.is_range_resident(0, data.len()));
-        #[cfg(not(target_os = "linux"))]
-        assert!(!mmap.is_range_resident(0, data.len()));
-        drop(mmap);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn open_ram_shared_loads_exact_bytes_and_deduplicates() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "onecat_ram_shared_{}_{nanos}.bin",
-            std::process::id()
-        ));
-        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i * 31 % 251) as u8).collect();
-        fs::write(&path, &payload).unwrap();
-        let (m1, m2) = (
-            MmapReadOnly::open_ram_shared(&path).unwrap(),
-            MmapReadOnly::open_ram_shared(&path).unwrap(),
-        );
-        assert!(m1.is_anon_ram() && m2.is_anon_ram() && m1.as_slice() == payload.as_slice());
-        assert_eq!(m1.as_slice().as_ptr(), m2.as_slice().as_ptr());
-        assert_eq!(m1.sampled_residency(32), (32, 32));
-        assert!(m1.is_range_resident(0, payload.len()));
-        drop((m1, m2));
-
-        let reported = std::sync::atomic::AtomicU64::new(0);
-        let pinned = MmapReadOnly::open_ram_shared_with_progress(&path, true, |n| {
-            reported.fetch_add(n, Ordering::Relaxed);
-        })
-        .unwrap();
-        let ptr_addr = pinned.as_slice().as_ptr() as usize;
-        assert_eq!(reported.load(Ordering::Relaxed), payload.len() as u64);
-        drop(pinned); // Simulate /v1/sleep dropping all rank handles; pinned Arc must survive.
-        let ptrs: Vec<usize> = thread::scope(|s| {
-            let expected = payload.as_slice();
-            let hs: Vec<_> = (0..4)
-                .map(|_| {
-                    let p = &path;
-                    s.spawn(move || {
-                        let m = MmapReadOnly::open_ram_shared(p).unwrap();
-                        assert_eq!(m.as_slice(), expected);
-                        m.as_slice().as_ptr() as usize
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        assert!(ptrs.iter().all(|&p| p == ptr_addr));
-        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if let Some(map) = SHARED_RAM_TABLES.get() {
-            let _ = map.lock().unwrap().remove(&key);
-        }
-        let _ = fs::remove_file(&path);
-    }
-}
+#[path = "host_tests.rs"]
+mod tests;

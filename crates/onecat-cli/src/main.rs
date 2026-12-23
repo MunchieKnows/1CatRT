@@ -187,7 +187,8 @@ async fn main() -> Result<()> {
             json,
             scheduler,
         } => {
-            let sched_policy = scheduler.into_policy_config()?;
+            let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
+            let hicache_gb = hicache_gb.unwrap_or(0.0);
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
             let overlays = PackOverlayArgs {
                 dflash2_dir,
@@ -216,7 +217,7 @@ async fn main() -> Result<()> {
                 gpu_memory_util,
                 strict_plan: !no_strict,
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
-                hicache_cpu_gb: hicache_gb.max(0.0),
+                hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -268,7 +269,8 @@ async fn main() -> Result<()> {
             spec_gpu_timing,
             scheduler,
         } => {
-            let sched_policy = scheduler.into_policy_config()?;
+            let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
+            let hicache_gb = hicache_gb.unwrap_or(0.0);
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
@@ -305,7 +307,7 @@ async fn main() -> Result<()> {
                     strict_plan: !no_strict,
                     enable_cudagraph: !no_cudagraph,
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb.max(0.0),
+                    hicache_cpu_gb: hicache_gb,
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
@@ -341,7 +343,7 @@ async fn main() -> Result<()> {
                 strict_plan: !no_strict,
                 enable_cudagraph: !no_cudagraph,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb.max(0.0),
+                hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -423,7 +425,8 @@ async fn main() -> Result<()> {
             pd_min_prompt,
             scheduler,
         } => {
-            let sched_policy = scheduler.into_policy_config()?;
+            let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
+            let hicache_gb = hicache_gb.unwrap_or(0.0);
             let engram = *foreign_engram;
             if engram.foreign_engram_dir.is_some() || engram.foreign_engram_adapter.is_some() {
                 onecat_models::qwen4_moe::set_foreign_engram_config(
@@ -473,7 +476,7 @@ async fn main() -> Result<()> {
                     enable_cudagraph: !no_cudagraph,
                     min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb.max(0.0),
+                    hicache_cpu_gb: hicache_gb,
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
@@ -513,7 +516,7 @@ async fn main() -> Result<()> {
                 host: host.clone(),
                 port,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb.max(0.0),
+                hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };

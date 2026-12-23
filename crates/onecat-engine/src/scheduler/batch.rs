@@ -247,6 +247,7 @@ impl ContinuousScheduler {
         let penalty_csr = self.build_penalty_csr_for_seqs(&seqs);
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
+        let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
 
         Some(ScheduledStep {
             input: StepInput {
@@ -290,6 +291,8 @@ impl ContinuousScheduler {
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
             hicache_prefetch_ops,
+            state_l2_demote_ops,
+            state_l2_promote_ops,
             pinned_restore_hashes,
             pending_gdn_saves,
             deferred_tail_saves,
@@ -490,6 +493,7 @@ impl ContinuousScheduler {
         let block_table = pack_block_tables(&block_tables_tmp, max_blocks);
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
+        let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
         Some(ScheduledStep {
             input: StepInput {
                 lora_adapter_ids: super::adapter_ids(&seqs),
@@ -532,6 +536,8 @@ impl ContinuousScheduler {
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
             hicache_prefetch_ops,
+            state_l2_demote_ops,
+            state_l2_promote_ops,
             pinned_restore_hashes: Vec::new(),
             pending_gdn_saves: Vec::new(),
             deferred_tail_saves: Vec::new(),
@@ -648,6 +654,7 @@ impl ContinuousScheduler {
         let penalty_csr = self.build_penalty_csr_for_seqs(&seqs);
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
+        let (state_l2_demote_ops, state_l2_promote_ops) = self.take_state_l2_ops();
 
         Some(ScheduledStep {
             input: StepInput {
@@ -691,6 +698,8 @@ impl ContinuousScheduler {
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
             hicache_prefetch_ops,
+            state_l2_demote_ops,
+            state_l2_promote_ops,
             pinned_restore_hashes: Vec::new(),
             pending_gdn_saves: Vec::new(),
             deferred_tail_saves: Vec::new(),

@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
-use onecat_models::blocks::GraphBucketPolicy;
+use onecat_models::blocks::{GraphBucketPolicy, TIERED_OVERFLOW_GRAPH_BIT};
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner, spec_graph_key,
 };
@@ -74,6 +74,7 @@ pub(super) fn capture_mtp_suffix_verify_sync(
     bucket: usize,
     k: usize,
     max_k: usize,
+    overflow: bool,
     stream: OnecatStream,
 ) -> Result<bool> {
     let (sess, comm, bar, abort) = (
@@ -83,13 +84,18 @@ pub(super) fn capture_mtp_suffix_verify_sync(
         &ctx.mtp_graph_abort,
     );
     let b = bucket;
+    let key_bit = if overflow {
+        TIERED_OVERFLOW_GRAPH_BIT
+    } else {
+        0
+    };
     runner.set_mtp_capture_width(k);
     let verify_res = capture_mtp_phase(
         runner,
         graph_cache,
         bar,
         abort,
-        spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k),
+        spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | key_bit,
         stream,
         |r| {
             r.prepare_mtp_verify_capture(sess, b, stream)?;
@@ -104,7 +110,7 @@ pub(super) fn capture_mtp_suffix_verify_sync(
         graph_cache,
         bar,
         abort,
-        spec_graph_key(MTP_SYNC_GRAPH_BASE, b, k, max_k),
+        spec_graph_key(MTP_SYNC_GRAPH_BASE, b, k, max_k) | key_bit,
         stream,
         |r| {
             r.prepare_mtp_sync_capture(sess, b, stream)?;
@@ -202,6 +208,7 @@ pub(super) fn capture_wide_suffix_tiers(
                     bucket,
                     wide_k,
                     max_k,
+                    false,
                     stream,
                 )?;
                 if ok {
@@ -256,11 +263,27 @@ pub(super) fn ensure_spec_graphs(
             },
         ))
         || (k_wide && st.suffix_capture_ks.contains(&k));
+    let overflow = st.runner.kv_overflow_active();
+    let key_bit = if overflow {
+        TIERED_OVERFLOW_GRAPH_BIT
+    } else {
+        0
+    };
+    let already_captured = if overflow {
+        st.captured_overflow_mtp_tiers.contains(&(bucket.unwrap_or(0), k))
+    } else {
+        st.captured_mtp_tiers.contains(&(bucket.unwrap_or(0), k))
+    };
+    let already_failed = if overflow {
+        st.failed_overflow_mtp_tiers.contains(&(bucket.unwrap_or(0), k))
+    } else {
+        st.failed_mtp_tiers.contains(&(bucket.unwrap_or(0), k))
+    };
     if k_graph_eligible
         && let Some(bucket) = bucket
         && ctx.plan.enable_cudagraph
-        && !st.captured_mtp_tiers.contains(&(bucket, k))
-        && !st.failed_mtp_tiers.contains(&(bucket, k))
+        && !already_captured
+        && !already_failed
     {
         let ok = if k_wide {
             capture_mtp_suffix_verify_sync(
@@ -270,6 +293,7 @@ pub(super) fn ensure_spec_graphs(
                 bucket,
                 k,
                 max_k,
+                overflow,
                 stream,
             )?
         } else {
@@ -280,29 +304,40 @@ pub(super) fn ensure_spec_graphs(
                 bucket,
                 k,
                 max_k,
-                false,
+                overflow,
                 stream,
             )?
         };
-        if ok {
+        if overflow {
+            if ok {
+                st.captured_overflow_mtp_tiers.insert((bucket, k));
+            } else {
+                st.failed_overflow_mtp_tiers.insert((bucket, k));
+            }
+        } else if ok {
             st.captured_mtp_tiers.insert((bucket, k));
         } else {
             st.failed_mtp_tiers.insert((bucket, k));
         }
     }
     Ok(bucket.filter(|&bucket| {
+        let is_cap = if overflow {
+            st.captured_overflow_mtp_tiers.contains(&(bucket, k))
+        } else {
+            st.captured_mtp_tiers.contains(&(bucket, k))
+        };
         k_graph_eligible
-            && st.captured_mtp_tiers.contains(&(bucket, k))
+            && is_cap
             && (is_ext
                 || st
                     .graph_cache
-                    .has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, bucket, k, max_k)))
+                    .has(spec_graph_key(MTP_DRAFT_GRAPH_BASE, bucket, k, max_k) | key_bit))
             && st
                 .graph_cache
-                .has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, k, max_k))
+                .has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, k, max_k) | key_bit)
             && st
                 .graph_cache
-                .has(spec_graph_key(MTP_SYNC_GRAPH_BASE, bucket, k, max_k))
+                .has(spec_graph_key(MTP_SYNC_GRAPH_BASE, bucket, k, max_k) | key_bit)
     }))
 }
 

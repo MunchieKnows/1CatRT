@@ -40,6 +40,8 @@ impl Qwen4MoeRank {
         // GDN ceiling even when the model drafter is shallower; model-drafted rounds stay at
         // the drafter's own step count.
         let ext_candidate = !round.external_drafts.is_empty();
+        let graph_bit = self.active_graph_key_bit();
+        let sub_bit = self.active_sub_key_bit();
         let (k, k1, eff_b, use_graph, draft_key, verify_key, sync_key, sub_key) = {
             let df = self.dflash2_ref()?;
             let max_k = if ext_candidate {
@@ -53,18 +55,14 @@ impl Qwen4MoeRank {
                 && bucket_size.is_some_and(|b| {
                     b <= df.shared.max_batch
                         && (ext_candidate
-                            || graph_cache.has(spec_graph_key(
-                                MTP_DRAFT_GRAPH_BASE,
-                                b,
-                                k,
-                                df.shared.steps,
-                            )))
-                        && graph_cache.has(spec_graph_key(
-                            MTP_VERIFY_GRAPH_BASE,
-                            b,
-                            k,
-                            df.shared.steps,
-                        ))
+                            || graph_cache.has(
+                                spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, k, df.shared.steps)
+                                    | graph_bit,
+                            ))
+                        && graph_cache.has(
+                            spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, df.shared.steps)
+                                | graph_bit,
+                        )
                 });
             let eff_b = if use_graph {
                 bucket_size.unwrap_or(actual_b)
@@ -74,10 +72,13 @@ impl Qwen4MoeRank {
             // Graph keys keep `df.shared.steps` as their fourth component on both the capture
             // and the execute side (the engine captures with `runner.mtp_steps()`), so wide
             // suffix rounds find their graphs regardless of the clamped width above.
-            let draft_key = spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, df.shared.steps);
-            let verify_key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, df.shared.steps);
-            let sync_key = spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, df.shared.steps);
-            let sub_key = spec_graph_key(0, eff_b, k, df.shared.steps) as usize;
+            let draft_key =
+                spec_graph_key(MTP_DRAFT_GRAPH_BASE, eff_b, k, df.shared.steps) | graph_bit;
+            let verify_key =
+                spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, df.shared.steps) | graph_bit;
+            let sync_key =
+                spec_graph_key(MTP_SYNC_GRAPH_BASE, eff_b, k, df.shared.steps) | graph_bit;
+            let sub_key = (spec_graph_key(0, eff_b, k, df.shared.steps) as usize) | sub_bit;
             (
                 k, k1, eff_b, use_graph, draft_key, verify_key, sync_key, sub_key,
             )
@@ -87,7 +88,7 @@ impl Qwen4MoeRank {
         // A malformed batch falls back to DFlash2's own drafts; the returned drafts say which ran.
         let use_ext = ext_candidate && round.external_drafts.len() == actual_b * k;
 
-        let dummy_kv = self.shared.kv_arena.dummy_block;
+        let dummy_kv = self.active_dummy_kv_block();
         let block_size_i32 = self.shared.kv_arena.block_size;
         let dummy_slot = dummy_kv * block_size_i32;
         let dst_stride = if use_graph {
