@@ -374,6 +374,14 @@ impl ContinuousScheduler {
             return 0;
         };
         self.refresh_shared_prefill_holds();
+        // A later short arrival still triggers demote_running_long_prefills_to_lane.
+        if plan.prefer_main_when_idle
+            && self.running.is_empty()
+            && self.lane.jobs.is_empty()
+            && self.waiting.len() == 1
+        {
+            return 0;
+        }
         // Multi-long burst coalescing (both simultaneous and staggered >= 4 long prompts with no
         // active decoders and no waiting short prompts to protect): drain idle lane jobs into
         // `running` and keep the burst on the 80-SM Main Path instead of splitting 4+4 across
