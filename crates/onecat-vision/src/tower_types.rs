@@ -343,6 +343,36 @@ impl VisionWorkspace {
         Ok(ws)
     }
 
+    /// Actual live allocations, including an oversized scatter buffer on cache hits.
+    pub fn retained_bytes(&self) -> usize {
+        [
+            &self.d_rgb_u8,
+            &self.d_cu_seqlens,
+            &self.d_grid_hw,
+            &self.d_rope_cos,
+            &self.d_rope_sin,
+            &self.d_patches_fp16,
+            &self.d_pos_embed,
+            &self.d_hidden,
+            &self.d_normed,
+            &self.d_qkv,
+            &self.d_q,
+            &self.d_k,
+            &self.d_v,
+            &self.d_attn_out,
+            &self.d_mlp_mid,
+            &self.d_mlp_aux,
+            &self.d_mlp_gate_up,
+            &self.d_merged,
+            &self.d_proj_mid,
+            &self.d_vision_embeds,
+            &self.d_vision_positions,
+        ]
+        .iter()
+        .map(|buf| buf.len())
+        .sum()
+    }
+
     pub fn estimated_vram_bytes(
         cfg: &VisionTowerConfig,
         max_patches: usize,
