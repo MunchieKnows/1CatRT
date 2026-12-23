@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cfloat>
 #include "paged_attn_common.cuh"
+#include "paged_attn_prefill_fa2.cuh"
 
 namespace {
 
@@ -30,16 +31,6 @@ static __device__ __forceinline__ uint4 v37_load_half8_u4(const __half* p) {
                     *reinterpret_cast<const uint32_t*>(&h23),
                     *reinterpret_cast<const uint32_t*>(&h45),
                     *reinterpret_cast<const uint32_t*>(&h67));
-}
-
-static __device__ __forceinline__ void v37_store_half8_u4(__half* p, uint4 v) {
-  if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
-    *reinterpret_cast<uint4*>(p) = v;
-  } else {
-    const __half* s = reinterpret_cast<const __half*>(&v);
-#pragma unroll
-    for (int32_t j = 0; j < 8; ++j) p[j] = s[j];
-  }
 }
 
 // 16B (8-half) XOR swizzle for [128][32] half SMEM tiles (c8 in 0..3):
@@ -1022,9 +1013,10 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
 template <bool kUnrotateH8 = false>
 __global__ __launch_bounds__(256, 4) void sm70_v37_splitk_combine_kernel(
     const float* __restrict__ o_partial, const float* __restrict__ m_partial,
-    const float* __restrict__ l_partial, __half* __restrict__ output,
-    int32_t m_rows, int32_t split_k, int32_t gqa_ratio, int32_t kv_head,
-    int32_t num_q_heads, int32_t num_kv_heads) {
+    const float* __restrict__ l_partial, const __half* __restrict__ gate,
+    __half* __restrict__ output, int32_t m_rows, int32_t split_k,
+    int32_t gqa_ratio, int32_t kv_head, int32_t num_q_heads,
+    int32_t num_kv_heads) {
   const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
   const int32_t row = static_cast<int32_t>(blockIdx.x) * 8 + warp;
@@ -1081,11 +1073,15 @@ __global__ __launch_bounds__(256, 4) void sm70_v37_splitk_combine_kernel(
   const half2 h23 = __floats2half2_rn(acc0.z * inv_l, acc0.w * inv_l);
   const half2 h45 = __floats2half2_rn(acc1.x * inv_l, acc1.y * inv_l);
   const half2 h67 = __floats2half2_rn(acc1.z * inv_l, acc1.w * inv_l);
-  v37_store_half8_u4(output + (dst_row << 8) + (lane << 3),
-                     make_uint4(*reinterpret_cast<const uint32_t*>(&h01),
-                                *reinterpret_cast<const uint32_t*>(&h23),
-                                *reinterpret_cast<const uint32_t*>(&h45),
-                                *reinterpret_cast<const uint32_t*>(&h67)));
+  uint4 out_u4 = make_uint4(*reinterpret_cast<const uint32_t*>(&h01),
+                            *reinterpret_cast<const uint32_t*>(&h23),
+                            *reinterpret_cast<const uint32_t*>(&h45),
+                            *reinterpret_cast<const uint32_t*>(&h67));
+  const int64_t dst_off = (dst_row << 8) + (lane << 3);
+  if (gate != nullptr) {
+    out_u4 = onecat::paged_attn_fa2::apply_gate_u4(out_u4, gate + dst_off);
+  }
+  onecat::sm70_fa2::store_half8_cg(output + dst_off, out_u4);
 }
 
 // ============================================================================
@@ -1120,6 +1116,8 @@ OnecatStatus ensure_v37_fa2_smem_attr() {
 
 template <OnecatKvCodec kCodec>
 OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
+                                              const __half* gate,
+                                              bool& gate_applied,
                                               cudaStream_t cu_stream,
                                               bool& ran_v37) {
   ran_v37 = false;
@@ -1244,14 +1242,15 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
 
     sm70_v37_splitk_combine_kernel<kCodec == ONECAT_KV_TQ4_NC>
         <<<comb_grid, 256, 0, cu_stream>>>(
-            o_partial, m_partial, l_partial, static_cast<__half*>(desc->output),
-            m_rows, split_k, gqa_ratio, kv_head, desc->num_q_heads,
-            desc->num_kv_heads);
+            o_partial, m_partial, l_partial, gate,
+            static_cast<__half*>(desc->output), m_rows, split_k, gqa_ratio,
+            kv_head, desc->num_q_heads, desc->num_kv_heads);
   }
 
   st = onecat::detail::check_cuda(cudaGetLastError(),
                                   "onecat_paged_attention(prefill_d256_v37)");
   if (st != ONECAT_OK) return st;
+  if (gate != nullptr) gate_applied = true;
   ran_v37 = true;
   return ONECAT_OK;
 }
@@ -1261,21 +1260,22 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
 namespace onecat::paged_attn_detail {
 
 OnecatStatus try_launch_v37_prefill_d256(const OnecatPagedAttnDesc* desc,
+                                         const __half* gate, bool& gate_applied,
                                          cudaStream_t cu_stream,
                                          bool& ran_v37) {
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
-      return try_launch_v37_prefill_d256_impl<ONECAT_KV_FP16>(desc, cu_stream,
-                                                              ran_v37);
+      return try_launch_v37_prefill_d256_impl<ONECAT_KV_FP16>(
+          desc, gate, gate_applied, cu_stream, ran_v37);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return try_launch_v37_prefill_d256_impl<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
-          desc, cu_stream, ran_v37);
+          desc, gate, gate_applied, cu_stream, ran_v37);
     case ONECAT_KV_FP8_E4M3:
       return try_launch_v37_prefill_d256_impl<ONECAT_KV_FP8_E4M3>(
-          desc, cu_stream, ran_v37);
+          desc, gate, gate_applied, cu_stream, ran_v37);
     case ONECAT_KV_TQ4_NC:
       return try_launch_v37_prefill_d256_impl<ONECAT_KV_TQ4_NC>(
-          desc, cu_stream, ran_v37);
+          desc, gate, gate_applied, cu_stream, ran_v37);
     default:
       ran_v37 = false;
       return ONECAT_OK;

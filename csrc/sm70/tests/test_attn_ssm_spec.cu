@@ -1482,6 +1482,28 @@ bool test_paged_attention_all(OnecatSession sess, OnecatStream st) {
           {8, 1}, {1024, 513}, 0, ONECAT_KV_INT8_PER_TOKEN_HEAD, true, true))
     return false;
 
+  // Fused q_gate prefill parity tests across v37, bm96_bn32, and D=128 FA2.
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "v37 Prefill Q=128 KV=512 H=8/1 D=256 FP16+g", 8, 1, 256,
+          16, {128}, {512}, 0, ONECAT_KV_FP16, true, true))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "v37 Prefill Q=128 KV=512 H=8/1 D=256 INT8+g", 8, 1, 256,
+          16, {128}, {512}, 0, ONECAT_KV_INT8_PER_TOKEN_HEAD, true, true))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "v37 Prefill Q=128 KV=512 H=8/1 D=256 FP8+g", 8, 1, 256,
+          16, {128}, {512}, 0, ONECAT_KV_FP8_E4M3, true, true))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "BM96 Prefill Q=64 KV=128 H=8/1 D=256 INT8+g", 8, 1, 256,
+          16, {64}, {128}, 0, ONECAT_KV_INT8_PER_TOKEN_HEAD, false, true))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "FA2 Prefill Q=64 KV=128 H=8/2 D=128 INT8+g", 8, 2, 128,
+          16, {64}, {128}, 0, ONECAT_KV_INT8_PER_TOKEN_HEAD, false, true))
+    return false;
+
   // Real Qwen3.5/3.8 HMMA884 Flash-V100 Prefill precision + timing benchmarks.
   if (!run_flash_hmma_prefill_bench(
           sess, st, "HMMA884 Q=1024 KV=2048 H=6/1 D=256 FP16", 1024, 2048, 6, 1,

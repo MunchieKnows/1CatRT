@@ -4,6 +4,7 @@
 // Zero getenv, regs <= 128, LOCAL == 0 on SM70.
 
 #include "qsa_common.cuh"
+#include "sm70_fa2_common.cuh"
 
 namespace {
 
@@ -231,14 +232,13 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
   const int32_t cta_t1 = ((split + 1) * n_tiles) / active_splits;
   const int32_t cta_nt = cta_t1 - cta_t0;
 
-  // 20.6 KiB static SMEM -> 4 CTAs/SM on V100!
+  // 19.6 KiB static SMEM (zero ps via RegP16) -> 4 CTAs/SM on V100!
   __shared__ __align__(16) union {
     struct {
-      __half qs[8][SLD];          // 2,176 B
+      __half qs[8][SLD];            // 2,176 B
       __half kvs[kWarps][KT][SLD];  // 17,408 B
-      __half ps[kWarps][8][KT];   // 1,024 B
     } loop;
-    __half s_oh[kWarps][8][SLD];  // 8,704 B
+    __half s_oh[kWarps][8][SLD];    // 8,704 B
   } smem;
   __shared__ __align__(16) float2 s_ml[kWarps][8];
   __shared__ bool s_is_last;
@@ -285,7 +285,8 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
       for (int32_t i = 0; i < 8; ++i) {
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
         if (base != nullptr && kb + i * 2 + ld_r0 < k_tile_end) {
-          v = __ldg(reinterpret_cast<const uint4*>(base + (i * 2) * s_tok));
+          v = onecat::sm70_fa2::ldg_cg_u4(
+              reinterpret_cast<const uint4*>(base + (i * 2) * s_tok));
         }
         *reinterpret_cast<uint4*>(&smem.loop.kvs[warp][i * 2 + ld_r0][ld_c8]) =
             v;
@@ -303,7 +304,7 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
           if (blk >= 0 && blk < a.bt_cols) {
             const int32_t p = __ldg(bt + blk);
             if (p >= 0) {
-              v = __ldg(reinterpret_cast<const uint4*>(
+              v = onecat::sm70_fa2::ldg_cg_u4(reinterpret_cast<const uint4*>(
                   cache_h + static_cast<int64_t>(p) * s_blk + off * s_tok +
                   ld_c8));
             }
@@ -418,16 +419,8 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
     l_o = l_o * alpha_o + sp_o;
     m_o = mx_o;
 
-    if (quad < 2) {
-      *reinterpret_cast<half2*>(&smem.loop.ps[warp][r_even][c_base]) =
-          __floats2half2_rn(pe0, pe1);
-      *reinterpret_cast<half2*>(&smem.loop.ps[warp][r_even][c_base + 4]) =
-          __floats2half2_rn(pe2, pe3);
-      *reinterpret_cast<half2*>(&smem.loop.ps[warp][r_odd][c_base]) =
-          __floats2half2_rn(po0, po1);
-      *reinterpret_cast<half2*>(&smem.loop.ps[warp][r_odd][c_base + 4]) =
-          __floats2half2_rn(po2, po3);
-    }
+    onecat::sm70_fa2::RegP16 reg_p;
+    reg_p.pack_f32(pe0, pe1, pe2, pe3, po0, po1, po2, po3, lane);
     if (!first_tile) {
 #pragma unroll
       for (int32_t t = 0; t < 4; ++t) {
@@ -443,16 +436,16 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
     }
     first_tile = false;
 
-    __syncwarp();
+    // All 32 lanes synchronized inside warp-shuffle reductions & reg_p.pack_f32;
+    // warp-private kvs[warp] is ready to overwrite with V without extra sync.
     load_kv_tile_warp(vc_h, a.sv_block, a.sv_tok, kb, k_tile_end, page_fast,
                       off_fast);
     __syncwarp();
 
 #pragma unroll 1
-    for (int32_t ks_sub = 0; ks_sub < KT; ks_sub += 4) {
-      const int32_t vr = ks_sub + v_k_sub;
-      const uint2 pa =
-          *reinterpret_cast<const uint2*>(&smem.loop.ps[warp][in_quad][ks_sub]);
+    for (int32_t ks = 0; ks < 4; ++ks) {
+      const int32_t vr = (ks << 2) + v_k_sub;
+      const uint2 pa = reg_p.get_dynamic(ks, lane);
 #pragma unroll
       for (int32_t db = 0; db < 4; ++db) {
         const uint2 vv = *reinterpret_cast<const uint2*>(
@@ -625,12 +618,11 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
   const int32_t cta_t1 = ((split + 1) * n_tiles) / active_splits;
   const int32_t cta_nt = cta_t1 - cta_t0;
 
-  // 31.2 KiB total SMEM/CTA -> 62.5 KiB for 2 CTAs/SM.
+  // 27.2 KiB total SMEM/CTA (zero ps via RegP16) -> 54.4 KiB for 2 CTAs/SM.
   __shared__ __align__(16) union {
     struct {
       __half qs[4][8][SLD];
       __half kvs[WarpPairs][KT][SLD];
-      __half ps[8][2][8][KT];
     } loop;
     __half s_oh[WarpPairs][16][SLD];
   } smem;
@@ -688,7 +680,8 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
       for (int32_t i = 0; i < 4; ++i) {
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
         if (base != nullptr && kb + i * 4 + ld_r0 < k_tile_end) {
-          v = __ldg(reinterpret_cast<const uint4*>(base + (i * 4) * s_tok));
+          v = onecat::sm70_fa2::ldg_cg_u4(
+              reinterpret_cast<const uint4*>(base + (i * 4) * s_tok));
         }
         *reinterpret_cast<uint4*>(&smem.loop.kvs[wp][i * 4 + ld_r0][ld_c8]) = v;
       }
@@ -705,7 +698,7 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
           if (blk >= 0 && blk < a.bt_cols) {
             const int32_t p = __ldg(bt + blk);
             if (p >= 0) {
-              v = __ldg(reinterpret_cast<const uint4*>(
+              v = onecat::sm70_fa2::ldg_cg_u4(reinterpret_cast<const uint4*>(
                   cache_h + static_cast<int64_t>(p) * s_blk + off * s_tok +
                   ld_c8));
             }
@@ -761,8 +754,8 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
       if (c0 + 5 >= lo_o && c0 + 5 <= hi_o) ok_mask |= 128u;
     }
 
-    auto qk_softmax_head = [&](int32_t qh_idx, int32_t ps_idx, float& me,
-                               float& le, float& mo, float& lo,
+    auto qk_softmax_head = [&](int32_t qh_idx, onecat::sm70_fa2::RegP16& reg_p,
+                               float& me, float& le, float& mo, float& lo,
                                float (&oa)[4][8]) {
       float s_acc[8] = {};
 #pragma unroll 1
@@ -821,18 +814,7 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
       lo = lo * alpha_o + sp_o;
       mo = mx_o;
 
-      if (quad < 2) {
-        *reinterpret_cast<half2*>(&smem.loop.ps[warp][ps_idx][r_even][c_base]) =
-            __floats2half2_rn(pe0, pe1);
-        *reinterpret_cast<half2*>(
-            &smem.loop.ps[warp][ps_idx][r_even][c_base + 4]) =
-            __floats2half2_rn(pe2, pe3);
-        *reinterpret_cast<half2*>(&smem.loop.ps[warp][ps_idx][r_odd][c_base]) =
-            __floats2half2_rn(po0, po1);
-        *reinterpret_cast<half2*>(
-            &smem.loop.ps[warp][ps_idx][r_odd][c_base + 4]) =
-            __floats2half2_rn(po2, po3);
-      }
+      reg_p.pack_f32(pe0, pe1, pe2, pe3, po0, po1, po2, po3, lane);
       if (!first_tile) {
 #pragma unroll
         for (int32_t t = 0; t < 4; ++t) {
@@ -848,8 +830,9 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
       }
     };
 
-    qk_softmax_head(qh_lo + 0, 0, m_e0, l_e0, m_o0, l_o0, o_acc[0]);
-    qk_softmax_head(qh_lo + 1, 1, m_e1, l_e1, m_o1, l_o1, o_acc[1]);
+    onecat::sm70_fa2::RegP16 reg_p0, reg_p1;
+    qk_softmax_head(qh_lo + 0, reg_p0, m_e0, l_e0, m_o0, l_o0, o_acc[0]);
+    qk_softmax_head(qh_lo + 1, reg_p1, m_e1, l_e1, m_o1, l_o1, o_acc[1]);
     first_tile = false;
 
     df_bar_sync_wp64(wp);
@@ -858,12 +841,10 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
     df_bar_sync_wp64(wp);
 
 #pragma unroll 1
-    for (int32_t ks_sub = 0; ks_sub < KT; ks_sub += 4) {
-      const int32_t vr = ks_sub + v_k_sub;
-      const uint2 pa0 = *reinterpret_cast<const uint2*>(
-          &smem.loop.ps[warp][0][in_quad][ks_sub]);
-      const uint2 pa1 = *reinterpret_cast<const uint2*>(
-          &smem.loop.ps[warp][1][in_quad][ks_sub]);
+    for (int32_t ks = 0; ks < 4; ++ks) {
+      const int32_t vr = (ks << 2) + v_k_sub;
+      const uint2 pa0 = reg_p0.get_dynamic(ks, lane);
+      const uint2 pa1 = reg_p1.get_dynamic(ks, lane);
 #pragma unroll
       for (int32_t db = 0; db < 4; ++db) {
         const uint2 vv = *reinterpret_cast<const uint2*>(

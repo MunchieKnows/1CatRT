@@ -882,10 +882,13 @@ OnecatStatus launch_paged_gqa_decode(const OnecatPagedAttnDesc* desc,
 
 OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess,
                                            const OnecatPagedAttnDesc* desc,
-                                           int cur_dev, cudaStream_t cu_stream,
+                                           const __half* gate,
+                                           bool& gate_applied, int cur_dev,
+                                           cudaStream_t cu_stream,
                                            bool& handled);
 
-OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc, int cur_dev,
-                                  cudaStream_t cu_stream);
+OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc,
+                                  const __half* gate, bool& gate_applied,
+                                  int cur_dev, cudaStream_t cu_stream);
 
 }  // namespace onecat::paged_attn_detail

@@ -1073,7 +1073,8 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
                                  desc->num_kv_heads * prefill_q_tiles;
     const bool use_2cta_tail_prefill =
         (desc->max_q_len > 8) &&
-        ((desc->max_q_len <= 32 && desc->max_kv_len >= 512) ||
+        ((desc->max_q_len <= 16 && desc->max_kv_len >= 64) ||
+         (desc->max_q_len <= 32 && desc->max_kv_len >= 512) ||
          (desc->max_q_len <= 64 && desc->max_kv_len >= 4096 &&
           desc->workspace != nullptr)) &&
         (prefill_ctas <= 8) && (max_group_queries64 >= 4);
@@ -1173,17 +1174,18 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
     cudaGetDevice(&cur_dev);
     bool ran_fast_prefix = false;
     OnecatStatus pst = onecat::paged_attn_detail::try_launch_paged_prefill_d256(
-        sess, desc, cur_dev, cu_stream, ran_fast_prefix);
+        sess, desc, gate, gate_applied, cur_dev, cu_stream, ran_fast_prefix);
     if (pst != ONECAT_OK) {
       return pst;
     }
     if (ran_fast_prefix) {
       return ONECAT_OK;
     }
-    return onecat::paged_attn_detail::launch_paged_prefill(desc, cur_dev,
-                                                           cu_stream);
+    return onecat::paged_attn_detail::launch_paged_prefill(
+        desc, gate, gate_applied, cur_dev, cu_stream);
   }
-  return onecat::paged_attn_detail::launch_paged_prefill(desc, 0, cu_stream);
+  return onecat::paged_attn_detail::launch_paged_prefill(
+      desc, gate, gate_applied, 0, cu_stream);
 }
 
 template <OnecatKvCodec kCodec>

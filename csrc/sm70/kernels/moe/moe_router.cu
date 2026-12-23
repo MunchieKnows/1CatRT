@@ -1052,7 +1052,7 @@ OnecatStatus launch_flagship_router_shared_up(
         desc->goff, m);
     return check_kernel_launch("skinny_moe_router_80cta_m8_kernel");
   }
-  if (m <= 16) {
+  if (m <= 32) {
     const unsigned grid_y = static_cast<unsigned>((m + 15) / 16);
     skinny_moe_router_shared_up_plan_m64_kernel<2, kInter, true, 3>
         <<<dim3(32u + su_ctas, grid_y), 256, 0, cu_stream>>>(

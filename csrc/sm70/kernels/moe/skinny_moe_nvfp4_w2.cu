@@ -777,15 +777,32 @@ OnecatStatus skinny_nvfp4_w2_impl(const OnecatMoeSkinnyNvfp4W2Desc* d,
   uint4* p3 = dp ? bufs.ar[bufs.rank ^ 3] : nullptr;
   const int rk = dp ? bufs.rank : 0;
 
-  // Fast 1-kernel path for M <= 8 flagship (H=2048, I=128, K=8) & Flash-Next
-  // (H=2560, I=160, K=10): 450 KiB static scratch, single kernel launch.
-  if (M <= 8 && (flagship_hcx || (flashnext_hcx && I == 160))) {
+  // Fast 1-kernel path for M <= 8 flagship Qwen4 (H=2048, I in {128, 256, 512},
+  // K=8; DirectHcxPush on TP4 I=128) & Flash-Next (H=2560, I=160, K=10):
+  // 450 KiB static scratch, single kernel launch (saves 40 launches + 23 MiB/round on TP2!).
+  const bool qwen4_m8_tp21 =
+      (!dp && H == 2048 && (I == 256 || I == 512) && tk == 8);
+  if (M <= 8 && (flagship_hcx || qwen4_m8_tp21 || (flashnext_hcx && I == 160))) {
     const uint32_t* seq = dp ? bufs.seq : nullptr;
     if (flagship_hcx) {
       return launch_skinny_nvfp4_w2_fused_m8<2048, 128, 8>(
           d->vec4_packed, dp, qc, qs, d->w2_gscales, d->w2_global_scale_host,
           per_expert_scale, inter, d->topk_weights, d->perm, d->gids, d->goff,
           hx, sa, sd, sg, out, M, mg, p1, p2, p3, seq, rk, cs);
+    }
+    if (qwen4_m8_tp21) {
+      if (I == 256) {
+        return launch_skinny_nvfp4_w2_fused_m8<2048, 256, 8>(
+            d->vec4_packed, false, qc, qs, d->w2_gscales,
+            d->w2_global_scale_host, per_expert_scale, inter, d->topk_weights,
+            d->perm, d->gids, d->goff, hx, sa, sd, sg, out, M, mg, nullptr,
+            nullptr, nullptr, nullptr, 0, cs);
+      }
+      return launch_skinny_nvfp4_w2_fused_m8<2048, 512, 8>(
+          d->vec4_packed, false, qc, qs, d->w2_gscales, d->w2_global_scale_host,
+          per_expert_scale, inter, d->topk_weights, d->perm, d->gids, d->goff,
+          hx, sa, sd, sg, out, M, mg, nullptr, nullptr, nullptr, nullptr, 0,
+          cs);
     }
     return launch_skinny_nvfp4_w2_fused_m8<2560, 160, 10>(
         d->vec4_packed, dp, qc, qs, d->w2_gscales, d->w2_global_scale_host,

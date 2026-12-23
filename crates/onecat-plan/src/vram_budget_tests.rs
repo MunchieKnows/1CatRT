@@ -588,9 +588,9 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     let mut model = flash_next_model_cfg();
     model.has_dflash2 = true;
 
-    // 1. NVLink + Mini-PD enabled -> DFlash2 stays full-context at INT8 under TQ4-NC:
-    //    main TQ4-NC (12L / DCP2 * 2 * (2048+64) = 25,344 B) + QSA idx (12,288 B) +
-    //    DFlash2 INT8 (5L * 2 * (4096+128) = 42,240 B) = 79,872 B = 78 KiB/block.
+    // 1. NVLink + Mini-PD enabled -> FP16 DFlash2 2048 sliding ring now coexists with
+    //    PrefillLane, dropping per-block cost to main TQ4-NC (25,344 B) + QSA idx (12,288 B)
+    //    = 37,632 B instead of 79,872 B!
     let hw_nv = v100_ecc_on_32gb(4);
     let cfg_nv = EngineConfig {
         pack_dir: tmp.clone(),
@@ -603,7 +603,7 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     };
     let plan_nv = SM70ExecutionPlan::resolve(&cfg_nv, &hw_nv, &model).unwrap();
     assert!(plan_nv.prefill_lane.enabled);
-    assert_eq!(plan_nv.vram.kv_block_bytes, 79_872);
+    assert_eq!(plan_nv.vram.kv_block_bytes, 37_632);
 
     // 2. PCIe (Mini-PD disabled) + C=8 -> DFlash2 2048 sliding ring activates, dropping per-block
     //    cost to main TQ4-NC + QSA idx = 37,632 B and expanding resident KV pool past 100K blocks.

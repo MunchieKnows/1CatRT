@@ -199,9 +199,15 @@ pub(super) fn init_dflash2_state(
         stream,
     )?;
 
-    // DFlash2 KV cache honors Qwen4's active KV codec (using INT8 when main QSA KV is TQ4-NC).
+    // DFlash2 sliding KV ring runs unconditionally in FP16 (~411 MiB/GPU for 2048-tok window)
+    // to unlock Volta HMMA884 draft attention and 2-launch fused 5-layer MTP_SYNC even under
+    // `--kv-codec int8`; when unringed, DFlash2 honors main KV codec (INT8 under TQ4-NC).
     let total_kv_blocks = layout.map_or(total_kv_blocks, |l| l.blocks());
-    let df_kv_codec = super::buffers::effective_df_kv_codec(kv_codec);
+    let df_kv_codec = if layout.is_some() {
+        KvCodecKind::Fp16
+    } else {
+        super::buffers::effective_df_kv_codec(kv_codec)
+    };
     let (df_kv_bytes, df_scale_off, df_scale_bytes) = super::buffers::df_kv_buffer_layout(
         total_kv_blocks,
         block_size as usize,
@@ -340,8 +346,20 @@ pub(super) fn init_dflash2_state(
         0
     })?;
 
+    let head_count = block_size as usize * df_local_kv as usize;
+    let ring_data = head_count * df_head_dim as usize * df_kv_codec.bytes_per_elem_x2() / 2;
+    let ring_scale = if df_kv_codec.has_scales() {
+        head_count * 4
+    } else {
+        0
+    };
+    let ring_parts = [(0, ring_data), (df_scale_off, ring_scale)];
     let shared = Arc::new(Qwen4DFlash2Shared {
         kv_blocks: total_kv_blocks,
+        kv_codec_kind: df_kv_codec,
+        ring_layout: layout,
+        ring_parts,
+        ring_active: df_max_batch,
         steps: df_steps,
         max_batch: df_max_batch,
         num_layers: df_num_layers,
@@ -399,18 +417,11 @@ pub(super) fn init_dflash2_state(
     Ok(DFlash2State {
         ring: layout
             .map(|l| {
-                let head_count = block_size as usize * df_local_kv as usize;
-                let data = head_count * df_head_dim as usize * kv_codec.bytes_per_elem_x2() / 2;
-                let scale = if kv_codec.has_scales() {
-                    head_count * 4
-                } else {
-                    0
-                };
                 super::dflash2_ring::Ring::alloc(
                     sess,
                     l,
                     df_max_batch,
-                    [(0, data), (df_scale_off, scale)],
+                    ring_parts,
                     bt_cap,
                     max_step_tokens,
                     stream,

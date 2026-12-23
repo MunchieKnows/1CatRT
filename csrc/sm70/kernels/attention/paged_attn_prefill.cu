@@ -3,6 +3,7 @@
 // (head_dim = 64, 128, 256; FP16 / INT8 / FP8 KV). Zero getenv, lmem == 0.
 
 #include "paged_attn_common.cuh"
+#include "paged_attn_prefill_fa2.cuh"
 
 namespace {
 
@@ -16,22 +17,22 @@ __global__ __launch_bounds__(
         const float* __restrict__ v_scales,
         const int32_t* __restrict__ block_table,
         const int32_t* __restrict__ seq_lens,
-        const int32_t* __restrict__ query_start_loc, __half* __restrict__ output,
+        const int32_t* __restrict__ query_start_loc,
+        const __half* __restrict__ gate, __half* __restrict__ output,
         int32_t max_blocks_per_seq, int32_t num_q_heads, int32_t num_kv_heads,
         int32_t block_size, int32_t sliding_window, float softmax_scale,
         bool is_causal) {
-  // D=256 uses BM=32 / 128 threads (27.4 KiB SMEM -> 3 CTAs/SM = 12 warps/SM,
-  // 2x finer causal tiles, 4-way burst __ldcs KV loads!) vs 1 CTA/SM at BM=64.
+  // D=256 uses BM=32 / 128 threads (24.6 KiB SMEM -> 3 CTAs/SM, zero s_p).
+  // D=64/128 use separate s_k & s_v + RegP32 (zero s_p, zero QK->PV barrier).
   constexpr int32_t kBM = (kHeadDim == 256) ? 32 : 64;
   constexpr int32_t kThreads = (kHeadDim == 256) ? 128 : 256;
   constexpr int32_t kBN = 32;
   constexpr int32_t kDChunk = (kHeadDim == 256) ? 128 : kHeadDim;
-  constexpr int32_t kPStride =
-      40;  // 80 B = 20 banks -> zero conflicts for P reads
+  constexpr bool kSepKV = (kHeadDim <= 128);
 
   __shared__ alignas(16) __half s_q[kBM][kHeadDim];
   __shared__ alignas(16) __half s_kv[kBN][kDChunk];
-  __shared__ alignas(16) __half s_p[kBM][kPStride];
+  __shared__ alignas(16) __half s_v_sep[kSepKV ? kBN : 1][kSepKV ? kDChunk : 1];
   __shared__ int64_t s_slot_head[kBN];
   __shared__ float s_ks[kBN];
   __shared__ float s_vs[kBN];
@@ -186,7 +187,7 @@ __global__ __launch_bounds__(
     }
     __syncthreads();
 
-    // 2. QK^T via Volta HMMA884 (S[kBM, 32] = Q @ K^T).
+    // 2. QK^T via Volta HMMA884 (S[kBM, 32] = Q @ K^T) using .cg KV loads.
     MmaTile8x32 s_acc;
     s_acc.zero();
 
@@ -194,8 +195,14 @@ __global__ __launch_bounds__(
     const int32_t q_row_smem = warp * 8 + in_quad;
     const int32_t k_row_smem = ((lane >> 2) & 3) * 8 + in_quad;
 
-    load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false>(
+    onecat::paged_attn_fa2::load_kv_chunk_to_smem_cg<kHeadDim, kDChunk, kCodec,
+                                                     kThreads>(
         &s_kv[0][0], k_cache, s_slot_head, s_valid, 0, tid);
+    if constexpr (kSepKV) {
+      onecat::paged_attn_fa2::load_kv_chunk_to_smem_cg<kHeadDim, kDChunk,
+                                                       kCodec, kThreads>(
+          &s_v_sep[0][0], v_cache, s_slot_head, s_valid, 0, tid);
+    }
     __syncthreads();
     if constexpr (kHeadDim == 256) {
       qk_accumulate_chunk<kHeadDim, kDChunk>(s_acc, &s_q[0][0], &s_kv[0][0],
@@ -207,15 +214,15 @@ __global__ __launch_bounds__(
 
     if constexpr (kHeadDim == 256) {
       __syncthreads();
-      load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false>(
+      onecat::paged_attn_fa2::load_kv_chunk_to_smem_cg<kHeadDim, kDChunk,
+                                                       kCodec, kThreads>(
           &s_kv[0][0], k_cache, s_slot_head, s_valid, 128, tid);
       __syncthreads();
       qk_accumulate_chunk<kHeadDim, kDChunk>(s_acc, &s_q[0][0], &s_kv[0][0],
                                              q_row_smem, k_row_smem, 32);
     }
 
-    // 3. Branch-free in-register online softmax for rows r_e and r_o + pack P.
-    // Flush r_e to s_p before r_o so pe0..pe5 don't overlap po2..po7 regs.
+    // 3. Branch-free in-register online softmax + register-only RegP32 repack.
     const int32_t kv0 = kv_tile + c0 + 0;
     const int32_t kv1 = kv_tile + c0 + 1;
     const int32_t kv4 = kv_tile + c0 + 4;
@@ -230,6 +237,7 @@ __global__ __launch_bounds__(
     const float ks5 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 5];
 
     float alpha_e;
+    uint32_t pe01_u32, pe45_u32;
     {
       const int32_t lo_e = s_q_lo[r_e];
       const int32_t hi_e = s_q_hi[r_e];
@@ -259,19 +267,22 @@ __global__ __launch_bounds__(
         m_e = m_new_e;
       }
       if constexpr (kCodec == ONECAT_KV_FP16) {
-        *reinterpret_cast<half2*>(&s_p[r_e][c0 + 0]) =
-            __floats2half2_rn(pe0, pe1);
-        *reinterpret_cast<half2*>(&s_p[r_e][c0 + 4]) =
-            __floats2half2_rn(pe4, pe5);
+        const half2 h01 = __floats2half2_rn(pe0, pe1);
+        const half2 h45 = __floats2half2_rn(pe4, pe5);
+        pe01_u32 = *reinterpret_cast<const uint32_t*>(&h01);
+        pe45_u32 = *reinterpret_cast<const uint32_t*>(&h45);
       } else {
-        *reinterpret_cast<half2*>(&s_p[r_e][c0 + 0]) =
+        const half2 h01 =
             __floats2half2_rn(pe0 * s_vs[c0 + 0], pe1 * s_vs[c0 + 1]);
-        *reinterpret_cast<half2*>(&s_p[r_e][c0 + 4]) =
+        const half2 h45 =
             __floats2half2_rn(pe4 * s_vs[c0 + 4], pe5 * s_vs[c0 + 5]);
+        pe01_u32 = *reinterpret_cast<const uint32_t*>(&h01);
+        pe45_u32 = *reinterpret_cast<const uint32_t*>(&h45);
       }
     }
 
     float alpha_o;
+    uint32_t po23_u32, po67_u32;
     {
       const int32_t r_o = r_e + 2;
       const int32_t lo_o = s_q_lo[r_o];
@@ -302,46 +313,51 @@ __global__ __launch_bounds__(
         m_o = m_new_o;
       }
       if constexpr (kCodec == ONECAT_KV_FP16) {
-        *reinterpret_cast<half2*>(&s_p[r_o][c0 + 0]) =
-            __floats2half2_rn(po2, po3);
-        *reinterpret_cast<half2*>(&s_p[r_o][c0 + 4]) =
-            __floats2half2_rn(po6, po7);
+        const half2 h23 = __floats2half2_rn(po2, po3);
+        const half2 h67 = __floats2half2_rn(po6, po7);
+        po23_u32 = *reinterpret_cast<const uint32_t*>(&h23);
+        po67_u32 = *reinterpret_cast<const uint32_t*>(&h67);
       } else {
-        *reinterpret_cast<half2*>(&s_p[r_o][c0 + 0]) =
+        const half2 h23 =
             __floats2half2_rn(po2 * s_vs[c0 + 0], po3 * s_vs[c0 + 1]);
-        *reinterpret_cast<half2*>(&s_p[r_o][c0 + 4]) =
+        const half2 h67 =
             __floats2half2_rn(po6 * s_vs[c0 + 4], po7 * s_vs[c0 + 5]);
+        po23_u32 = *reinterpret_cast<const uint32_t*>(&h23);
+        po67_u32 = *reinterpret_cast<const uint32_t*>(&h67);
       }
     }
 
     o_acc.scale_rows(alpha_e, alpha_o);
-    __syncthreads();
+    onecat::sm70_fa2::RegP32 reg_p;
+    reg_p.pack_u32(pe01_u32, pe45_u32, po23_u32, po67_u32, lane);
 
-    // 4. PV via Volta HMMA884 (O[kBM, D] += P[kBM, 32] @ V[32, D]).
+    // 4. PV via Volta HMMA884 (O[kBM, D] += RegP32 @ V[32, D]).
     const int32_t v_k_sub = lane & 3;
     const int32_t pv_base_c4 = ((lane >> 2) & 3) * 2 + ((lane & 16) >> 4);
-    load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false>(
-        &s_kv[0][0], v_cache, s_slot_head, s_valid, 0, tid);
-    __syncthreads();
-
     if constexpr (kHeadDim == 64) {
-      pv_accumulate_2tiles(o_acc.t0, o_acc.t1, &s_p[q_row_smem][0], &s_kv[0][0],
-                           pv_base_c4, v_k_sub);
+      onecat::paged_attn_fa2::pv_accumulate_2tiles_regp(
+          o_acc.t0, o_acc.t1, reg_p, &s_v_sep[0][0], pv_base_c4, v_k_sub, lane);
     } else if constexpr (kHeadDim == 128) {
-      pv_accumulate_4tiles(o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3,
-                           &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
-                           v_k_sub);
+      onecat::paged_attn_fa2::pv_accumulate_4tiles_regp(
+          o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3, reg_p, &s_v_sep[0][0],
+          pv_base_c4, v_k_sub, lane);
     } else {
-      pv_accumulate_4tiles(o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3,
-                           &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
-                           v_k_sub);
       __syncthreads();
-      load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, kThreads, false>(
+      onecat::paged_attn_fa2::load_kv_chunk_to_smem_cg<kHeadDim, kDChunk,
+                                                       kCodec, kThreads>(
+          &s_kv[0][0], v_cache, s_slot_head, s_valid, 0, tid);
+      __syncthreads();
+      onecat::paged_attn_fa2::pv_accumulate_4tiles_regp(
+          o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3, reg_p, &s_kv[0][0],
+          pv_base_c4, v_k_sub, lane);
+      __syncthreads();
+      onecat::paged_attn_fa2::load_kv_chunk_to_smem_cg<kHeadDim, kDChunk,
+                                                       kCodec, kThreads>(
           &s_kv[0][0], v_cache, s_slot_head, s_valid, 128, tid);
       __syncthreads();
-      pv_accumulate_4tiles(o_acc.t4, o_acc.t5, o_acc.t6, o_acc.t7,
-                           &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
-                           v_k_sub);
+      onecat::paged_attn_fa2::pv_accumulate_4tiles_regp(
+          o_acc.t4, o_acc.t5, o_acc.t6, o_acc.t7, reg_p, &s_kv[0][0],
+          pv_base_c4, v_k_sub, lane);
     }
     __syncthreads();
   }
@@ -364,22 +380,16 @@ __global__ __launch_bounds__(
     const int32_t r = g / kQCols8;
     const int32_t c8 = g - r * kQCols8;
     if (q_tile_base_ep + r < q_len_ep) {
-      __half* out_p =
-          output +
+      const int64_t out_off =
           (static_cast<int64_t>(q_start_ep + q_tile_base_ep + r) * num_q_heads +
            q_head_ep) *
               kHeadDim +
           c8 * 8;
-      const uint4 val = *reinterpret_cast<const uint4*>(&s_q[r][c8 * 8]);
-      if ((reinterpret_cast<uintptr_t>(out_p) & 15u) == 0u) {
-        *reinterpret_cast<uint4*>(out_p) = val;
-      } else {
-        const __half* src_h = reinterpret_cast<const __half*>(&val);
-#pragma unroll
-        for (int32_t j = 0; j < 8; ++j) {
-          out_p[j] = src_h[j];
-        }
+      uint4 val = *reinterpret_cast<const uint4*>(&s_q[r][c8 * 8]);
+      if (gate != nullptr) {
+        val = onecat::paged_attn_fa2::apply_gate_u4(val, gate + out_off);
       }
+      onecat::sm70_fa2::store_half8_cg(output + out_off, val);
     }
   }
 }
@@ -387,8 +397,9 @@ __global__ __launch_bounds__(
 
 template <int kHeadDim, OnecatKvCodec kCodec>
 OnecatStatus launch_paged_prefill_impl(const OnecatPagedAttnDesc* desc,
+                                       const __half* gate, bool& gate_applied,
                                        int cur_dev, cudaStream_t cu_stream) {
-  if constexpr (kHeadDim == 256) {
+  if constexpr (kHeadDim >= 128) {
     static std::atomic<uint32_t> prefill_carveout_mask{0u};
     const uint32_t dev_bit = 1u << (cur_dev & 31);
     if ((prefill_carveout_mask.load(std::memory_order_relaxed) & dev_bit) ==
@@ -409,24 +420,29 @@ OnecatStatus launch_paged_prefill_impl(const OnecatPagedAttnDesc* desc,
           static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
           static_cast<const float*>(desc->k_scales),
           static_cast<const float*>(desc->v_scales), desc->block_table,
-          desc->seq_lens, desc->query_start_loc,
+          desc->seq_lens, desc->query_start_loc, gate,
           static_cast<__half*>(desc->output), desc->max_blocks_per_seq,
           desc->num_q_heads, desc->num_kv_heads, desc->block_size,
           desc->sliding_window, desc->softmax_scale, desc->is_causal);
+  if (gate != nullptr) gate_applied = true;
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_paged_attention(prefill)");
 }
 
 template <OnecatKvCodec kCodec>
 OnecatStatus launch_paged_prefill_codec(const OnecatPagedAttnDesc* desc,
+                                        const __half* gate, bool& gate_applied,
                                         int cur_dev, cudaStream_t cu_stream) {
   switch (desc->head_dim) {
     case 64:
-      return launch_paged_prefill_impl<64, kCodec>(desc, cur_dev, cu_stream);
+      return launch_paged_prefill_impl<64, kCodec>(desc, gate, gate_applied,
+                                                   cur_dev, cu_stream);
     case 128:
-      return launch_paged_prefill_impl<128, kCodec>(desc, cur_dev, cu_stream);
+      return launch_paged_prefill_impl<128, kCodec>(desc, gate, gate_applied,
+                                                    cur_dev, cu_stream);
     case 256:
-      return launch_paged_prefill_impl<256, kCodec>(desc, cur_dev, cu_stream);
+      return launch_paged_prefill_impl<256, kCodec>(desc, gate, gate_applied,
+                                                    cur_dev, cu_stream);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention(prefill): unsupported head_dim");
@@ -438,26 +454,27 @@ OnecatStatus launch_paged_prefill_codec(const OnecatPagedAttnDesc* desc,
 
 namespace onecat::paged_attn_detail {
 
-OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc, int cur_dev,
-                                  cudaStream_t cu_stream) {
+OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc,
+                                  const __half* gate, bool& gate_applied,
+                                  int cur_dev, cudaStream_t cu_stream) {
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
-      return launch_paged_prefill_codec<ONECAT_KV_FP16>(desc, cur_dev,
-                                                        cu_stream);
+      return launch_paged_prefill_codec<ONECAT_KV_FP16>(
+          desc, gate, gate_applied, cur_dev, cu_stream);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return launch_paged_prefill_codec<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
-          desc, cur_dev, cu_stream);
+          desc, gate, gate_applied, cur_dev, cu_stream);
     case ONECAT_KV_FP8_E4M3:
-      return launch_paged_prefill_codec<ONECAT_KV_FP8_E4M3>(desc, cur_dev,
-                                                            cu_stream);
+      return launch_paged_prefill_codec<ONECAT_KV_FP8_E4M3>(
+          desc, gate, gate_applied, cur_dev, cu_stream);
     case ONECAT_KV_TQ4_NC:
       if (desc->head_dim != 256) {
         onecat::detail::set_last_error(
             "onecat_paged_attention(prefill): ONECAT_KV_TQ4_NC requires head_dim==256");
         return ONECAT_ERR_UNSUPPORTED;
       }
-      return launch_paged_prefill_impl<256, ONECAT_KV_TQ4_NC>(desc, cur_dev,
-                                                              cu_stream);
+      return launch_paged_prefill_impl<256, ONECAT_KV_TQ4_NC>(
+          desc, gate, gate_applied, cur_dev, cu_stream);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention: unsupported kv_codec");

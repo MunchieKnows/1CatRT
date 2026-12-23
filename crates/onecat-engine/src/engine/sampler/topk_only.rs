@@ -67,10 +67,34 @@ pub(in crate::engine) fn execute_sampled_topk_rejection(
 ) -> Result<Option<SpecRejectionOutput>> {
     validate_seeds(sampling, seq_seeds, num_seqs as usize)?;
     let rows = (num_seqs as usize) * (verify_k as usize);
-    let temperatures: Vec<f32> = sampling.iter().map(|s| s.temperature).collect();
+    let shards = if sharded { world_size } else { 1 };
+    let total_words = shards * rows * SPARSE_TOPK_PACK_STRIDE;
+    let mut hs = sb
+        .h_shortlist
+        .lock()
+        .map_err(|_| anyhow::anyhow!("SamplerBuffers h_shortlist lock poisoned"))?;
+    let slot = hs.temp_slot;
+    hs.temp_slot ^= 1;
+    for (dst, s) in hs.temps[slot][..num_seqs as usize]
+        .iter_mut()
+        .zip(sampling.iter())
+    {
+        *dst = s.temperature;
+    }
     sb.d_temperatures
-        .copy_from_host_slice(&temperatures, stream)?;
+        .copy_from_host_slice(&hs.temps[slot][..num_seqs as usize], stream)?;
     let gathered = gather_packed_topk(world_size, comm, sharded, sb, rows as i32, stream)?;
+    // Queue async pinned D2H of gathered candidate lists BEFORE `sample_gathered_rows`'s single
+    // `stream_sync(stream)` so both sampled tokens and certification lists arrive in ONE sync
+    // with zero pageable `Vec` allocations!
+    match sb.d_gather_packed.as_ref() {
+        Some(all) if shards > 1 => {
+            all.copy_to_host_slice(&mut hs.gathered_packed[..total_words], stream)?
+        }
+        _ => sb
+            .d_local_packed
+            .copy_to_host_slice(&mut hs.gathered_packed[..total_words], stream)?,
+    }
     let out = sample_gathered_rows(
         rank,
         world_size,
@@ -84,18 +108,14 @@ pub(in crate::engine) fn execute_sampled_topk_rejection(
         seq_seeds,
         stream,
     )?;
-    let shards = if sharded { world_size } else { 1 };
-    let mut lists = vec![0u32; shards * rows * SPARSE_TOPK_PACK_STRIDE];
-    match sb.d_gather_packed.as_ref() {
-        Some(all) if shards > 1 => all.copy_to_host_slice(&mut lists, stream)?,
-        _ => sb.d_local_packed.copy_to_host_slice(&mut lists, stream)?,
-    }
+    let lists = &hs.gathered_packed[..total_words];
     let complete = sampling.iter().enumerate().all(|(s, params)| {
         params.candidate_rank().is_some_and(|rank| {
             (s * verify_k as usize..(s + 1) * verify_k as usize)
-                .all(|row| row_lists_cover_rank(&lists, shards, rows, row, rank))
+                .all(|row| row_lists_cover_rank_f32(lists, shards, rows, row, rank))
         })
     });
+    drop(hs);
     if !complete {
         tracing::debug!(rows, "sampled top-k not certified; using exact logits");
     }
@@ -104,8 +124,8 @@ pub(in crate::engine) fn execute_sampled_topk_rejection(
 
 /// Whether the `rank`-th best listed logit of `row` beats what any unlisted token can have, i.e.
 /// the ceiling that every shard leaves in its probe slot.
-fn row_lists_cover_rank(
-    lists: &[u32],
+fn row_lists_cover_rank_f32(
+    lists: &[f32],
     shards: usize,
     rows: usize,
     row: usize,
@@ -116,13 +136,25 @@ fn row_lists_cover_rank(
         &lists[at..at + SPARSE_TOPK_PACK_STRIDE]
     };
     let ceiling = (0..shards)
-        .map(|s| f32::from_bits(shard(s)[2 * SPARSE_TOPK_K + 1]))
+        .map(|s| shard(s)[2 * SPARSE_TOPK_K + 1])
         .fold(f32::NEG_INFINITY, f32::max);
     let above = (0..shards)
         .flat_map(|s| &shard(s)[..SPARSE_TOPK_K])
-        .filter(|&&v| f32::from_bits(v) > ceiling)
+        .filter(|&&v| v > ceiling)
         .count();
     rank >= 1 && ceiling.is_finite() && above >= rank
+}
+
+#[cfg(test)]
+fn row_lists_cover_rank(
+    lists: &[u32],
+    shards: usize,
+    rows: usize,
+    row: usize,
+    rank: usize,
+) -> bool {
+    let f32s: Vec<f32> = lists.iter().map(|&u| f32::from_bits(u)).collect();
+    row_lists_cover_rank_f32(&f32s, shards, rows, row, rank)
 }
 
 #[cfg(test)]

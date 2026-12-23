@@ -323,6 +323,7 @@ struct DFlashArConvNormArgs {
   unsigned char* ar_p2;
   int32_t rank;
   int32_t block_size;
+  int32_t batch_tokens;
   int32_t d_stride0;
   int32_t d_stride1;
   float residual_scale;
@@ -493,6 +494,9 @@ __global__ __launch_bounds__(256, 2) void dflash_ar_conv_rmsnorm_h2048_kernel(
   static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4);
   const int32_t row = static_cast<int32_t>(blockIdx.x);    // 0..7 within chunk
   const int32_t chunk = static_cast<int32_t>(blockIdx.y);  // 0..chunks-1
+  const int32_t chunk_rem = a.batch_tokens - chunk * 8;
+  const int32_t chunk_rows = (chunk_rem < 8) ? chunk_rem : 8;
+  if (row >= chunk_rows) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);   // 0..255 (H/8)
   const int32_t warp = tid >> 5;                           // 0..7
   const int32_t lane = tid & 31;                           // 0..31
@@ -723,10 +727,33 @@ __global__ __launch_bounds__(256, 2) void dflash_ar_conv_rmsnorm_h2048_kernel(
         empty_v);
   }
 
+  if (row == 0 && chunk_rows < 8) {
+    for (int32_t er = chunk_rows; er < 8; ++er) {
+      const int32_t extra_off = er * 256 + tid;
+      ll_st_cg_u4(
+          reinterpret_cast<uint4*>(self_buf + clr_base +
+                                   static_cast<size_t>(p0) * kDfPushRankBytes) +
+              extra_off,
+          empty_v);
+      if constexpr (WORLD_SIZE == 4) {
+        ll_st_cg_u4(
+            reinterpret_cast<uint4*>(self_buf + clr_base +
+                                     static_cast<size_t>(p1) * kDfPushRankBytes) +
+                extra_off,
+            empty_v);
+        ll_st_cg_u4(
+            reinterpret_cast<uint4*>(self_buf + clr_base +
+                                     static_cast<size_t>(p2) * kDfPushRankBytes) +
+                extra_off,
+            empty_v);
+      }
+    }
+  }
+
   __threadfence();
   __syncthreads();
   if (tid == 0) {
-    if (atomicAdd(&ctrl[16], 1u) == 7u) {
+    if (atomicAdd(&ctrl[16], 1u) == static_cast<unsigned>(chunk_rows - 1)) {
       ll_st_vol_u32(&ctrl[16], 0u);
       ll_st_vol_u32(&ctrl[0], (slot + 1u) & 3u);
       __threadfence();
@@ -1034,8 +1061,8 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
       desc->delta == nullptr || desc->base == nullptr ||
       desc->residual_f32 == nullptr || desc->norm_weight == nullptr ||
       desc->out_norm == nullptr || desc->out_res_f32 == nullptr ||
-      desc->num_tokens < 0 || (desc->num_tokens % 8) != 0 ||
-      desc->block_size <= 0) {
+      desc->num_tokens < 0 || desc->block_size <= 0 ||
+      (desc->num_tokens % desc->block_size) != 0) {
     onecat::detail::set_last_error(
         "onecat_p2p_ll_ar_conv_rmsnorm: invalid argument");
     return ONECAT_ERR_INVALID_ARG;
@@ -1083,11 +1110,14 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   const int32_t rk = h->rank;
-  const int32_t total_chunks = num_tokens / 8;
+  const int32_t total_chunks = (num_tokens + 7) / 8;
   for (int32_t c0 = 0; c0 < total_chunks; c0 += kDfPushMaxChunks) {
     const int32_t cur_chunks =
         (total_chunks - c0 < kDfPushMaxChunks) ? (total_chunks - c0) : kDfPushMaxChunks;
     const int64_t row_off = static_cast<int64_t>(c0) * 8;
+    const int32_t rem_tokens = num_tokens - static_cast<int32_t>(row_off);
+    const int32_t batch_tokens =
+        (rem_tokens < cur_chunks * 8) ? rem_tokens : (cur_chunks * 8);
     DFlashArConvNormArgs args{};
     args.out_norm = static_cast<half*>(out_norm) + row_off * 2048;
     args.out_res = static_cast<float*>(out_res_f32) + row_off * 2048;
@@ -1105,13 +1135,16 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
     args.ar_p2 = (W == kTp4) ? g->dflash_ar[rk ^ 3] : nullptr;
     args.rank = rk;
     args.block_size = block_size;
+    args.batch_tokens = batch_tokens;
     args.d_stride0 = d_stride0;
     args.d_stride1 = d_stride1;
     args.residual_scale = residual_scale;
     args.inv_residual_scale = (residual_scale != 0.0f) ? (1.0f / residual_scale) : 1.0f;
     args.eps = eps;
 
-    const dim3 grid(8u, static_cast<unsigned int>(cur_chunks), 1u);
+    const unsigned grid_x =
+        static_cast<unsigned>((batch_tokens < 8) ? batch_tokens : 8);
+    const dim3 grid(grid_x, static_cast<unsigned int>(cur_chunks), 1u);
     if (W == 2) {
       dflash_ar_conv_rmsnorm_h2048_kernel<2><<<grid, 256u, 0, cu_stream>>>(args);
     } else {

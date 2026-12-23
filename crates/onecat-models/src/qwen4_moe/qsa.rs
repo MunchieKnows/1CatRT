@@ -252,7 +252,7 @@ impl Qwen4ExecView<'_> {
         let can_fuse_qk_pre_idx = !self.has_active_mrope
             && !self.has_rope_pos_delta
             && attn.indexer.is_some()
-            && max_q_len <= 8
+            && max_q_len <= 16
             && num_tokens <= 512
             && sh.head_dim == 256
             && sh.rotary_dim == 64
@@ -374,13 +374,19 @@ impl Qwen4ExecView<'_> {
             DevicePtr::null()
         };
         let mut gate_fused = false;
-        let can_g4_dense = self.allow_global_bss_decode_kernels()
+        let can_sparse_h1 = self.allow_global_bss_decode_kernels()
             && max_q_len <= 8
             && num_seqs <= 64
             && sh.head_dim == 256
             && sh.kv_arena.block_size == 16
-            && kv_is_unscaled
+            && matches!(
+                sh.kv_arena.kv_codec_kind,
+                onecat_plan::KvCodecKind::Fp16
+                    | onecat_plan::KvCodecKind::Int8PerTokenHead
+                    | onecat_plan::KvCodecKind::Fp8E4m3
+            )
             && (sh.local_q_heads % (sh.local_kv_heads * 4)) == 0;
+        let can_g4_dense = can_sparse_h1 && kv_is_unscaled;
         let can_union_prefill = num_tokens >= 32
             && sh.head_dim == 256
             && sh.kv_arena.block_size == 16
@@ -551,22 +557,17 @@ impl Qwen4ExecView<'_> {
                 kv_codec: sh.kv_arena.kv_codec,
             };
 
-            if can_g4_dense
+            if can_sparse_h1
                 && self.allow_verify_gdn_3in1
                 && sh.qsa_indexer_heads == 4
                 && sh.qsa_indexer_dim == 128
             {
-                // Runtime-gated CUDA-Graph decode path (handles C=1..64 via automatic
-                // workspace sub-chunking inside `run_qsa_gated_scorer_and_topk`):
-                //   seq_len <= budget -> Volta HMMA884 G=4/8 Dense + fused q_gate
-                //   seq_len >  budget -> Volta HMMA884 Scorer -> TopK -> Page16 Sparse + fused q_gate
-                // For C=1 DFlash2 long_verify (`num_seqs == 1 && max_q_len > 1`),
-                // short_verify_l1_39_graphs handles `<= budget`, so skip redundant dense launch!
-                let budget = sh.qsa_indexer_budget;
-                let skip_dense_c1_sparse = self.allow_verify_gdn_3in1
-                    && num_seqs == 1
-                    && max_q_len > 1
-                    && sh.dflash2.is_some();
+                let budget = if can_g4_dense { sh.qsa_indexer_budget } else { 0 };
+                let skip_dense_c1_sparse = !can_g4_dense
+                    || (self.allow_verify_gdn_3in1
+                        && num_seqs == 1
+                        && max_q_len > 1
+                        && sh.dflash2.is_some());
                 if !skip_dense_c1_sparse {
                     ops_attn::qsa_dense_decode_g4_m8_fp16(
                         &OnecatQsaDenseDecodeDesc {

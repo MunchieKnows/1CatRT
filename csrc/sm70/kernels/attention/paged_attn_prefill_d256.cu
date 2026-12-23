@@ -5,6 +5,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv. Zero local-memory spill (lmem == 0).
 
 #include "paged_attn_common.cuh"
+#include "paged_attn_prefill_fa2.cuh"
 
 #include <cublasLt.h>
 
@@ -13,6 +14,7 @@
 
 namespace onecat::paged_attn_detail {
 OnecatStatus try_launch_v37_prefill_d256(const OnecatPagedAttnDesc* desc,
+                                         const __half* gate, bool& gate_applied,
                                          cudaStream_t cu_stream,
                                          bool& ran_v37);
 }  // namespace onecat::paged_attn_detail
@@ -31,16 +33,6 @@ static __device__ __forceinline__ uint4 load_half8_u4(const __half* p) {
                     *reinterpret_cast<const uint32_t*>(&h23),
                     *reinterpret_cast<const uint32_t*>(&h45),
                     *reinterpret_cast<const uint32_t*>(&h67));
-}
-
-static __device__ __forceinline__ void store_half8_u4(__half* p, uint4 val) {
-  if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
-    *reinterpret_cast<uint4*>(p) = val;
-  } else {
-    const __half* s = reinterpret_cast<const __half*>(&val);
-#pragma unroll
-    for (int32_t j = 0; j < 8; ++j) p[j] = s[j];
-  }
 }
 
 // Unified No-Split-D D=256 Paged Prefill (BM=96, BN=32, 384t = 12 warps =
@@ -306,7 +298,8 @@ flash_v100_paged_prefill_d256_bm96_bn32_kernel(
     const void* __restrict__ v_cache, const float* __restrict__ k_scales,
     const float* __restrict__ v_scales, const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ seq_lens,
-    const int32_t* __restrict__ query_start_loc, __half* __restrict__ output,
+    const int32_t* __restrict__ query_start_loc,
+    const __half* __restrict__ gate, __half* __restrict__ output,
     int32_t max_blocks_per_seq, int32_t num_q_heads, int32_t num_kv_heads,
     int32_t block_size, int32_t block_size_shift, int32_t sliding_window,
     float softmax_scale, bool is_causal) {
@@ -541,8 +534,12 @@ flash_v100_paged_prefill_d256_bm96_bn32_kernel(
     const int32_t r = wid + k * 12;
     const int64_t qr = s_q_row_ep[r];
     if (qr >= 0) {
-      store_half8_u4(output + (qr << 8) + (lane << 3),
-                     *reinterpret_cast<const uint4*>(&sm.s_q[r][lane << 3]));
+      const int64_t out_off = (qr << 8) + (lane << 3);
+      uint4 out_u4 = *reinterpret_cast<const uint4*>(&sm.s_q[r][lane << 3]);
+      if (gate != nullptr) {
+        out_u4 = onecat::paged_attn_fa2::apply_gate_u4(out_u4, gate + out_off);
+      }
+      onecat::sm70_fa2::store_half8_cg(output + out_off, out_u4);
     }
   }
 }
@@ -1194,8 +1191,9 @@ __global__ __launch_bounds__(256, 6) void flash_v100_o_accum_d256_kernel(
 
 __global__ __launch_bounds__(256, 4) void flash_v100_o_epilogue_d256_kernel(
     const float* __restrict__ o_acc, const float* __restrict__ l_acc,
-    __half* __restrict__ output, int32_t m_rows, int32_t gqa_ratio,
-    int32_t kv_head, int32_t num_q_heads, int32_t num_kv_heads) {
+    const __half* __restrict__ gate, __half* __restrict__ output,
+    int32_t m_rows, int32_t gqa_ratio, int32_t kv_head, int32_t num_q_heads,
+    int32_t num_kv_heads) {
   const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
   const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
   const int32_t row = static_cast<int32_t>(blockIdx.x) * 8 + warp;
@@ -1215,16 +1213,21 @@ __global__ __launch_bounds__(256, 4) void flash_v100_o_epilogue_d256_kernel(
   const half2 h23 = __floats2half2_rn(o0.z * inv_l, o0.w * inv_l);
   const half2 h45 = __floats2half2_rn(o1.x * inv_l, o1.y * inv_l);
   const half2 h67 = __floats2half2_rn(o1.z * inv_l, o1.w * inv_l);
-  store_half8_u4(output + (dst_row << 8) + (lane << 3),
-                 make_uint4(*reinterpret_cast<const uint32_t*>(&h01),
+  uint4 out_u4 = make_uint4(*reinterpret_cast<const uint32_t*>(&h01),
                             *reinterpret_cast<const uint32_t*>(&h23),
                             *reinterpret_cast<const uint32_t*>(&h45),
-                            *reinterpret_cast<const uint32_t*>(&h67)));
+                            *reinterpret_cast<const uint32_t*>(&h67));
+  const int64_t dst_off = (dst_row << 8) + (lane << 3);
+  if (gate != nullptr) {
+    out_u4 = onecat::paged_attn_fa2::apply_gate_u4(out_u4, gate + dst_off);
+  }
+  onecat::sm70_fa2::store_half8_cg(output + dst_off, out_u4);
 }
 
 template <OnecatKvCodec kCodec>
 OnecatStatus try_cublaslt_prefill_d256(OnecatSession sess,
                                        const OnecatPagedAttnDesc* desc,
+                                       const __half* gate, bool& gate_applied,
                                        int target_dev, cudaStream_t cu_stream,
                                        bool& ran_fast) {
   ran_fast = false;
@@ -1384,13 +1387,14 @@ OnecatStatus try_cublaslt_prefill_d256(OnecatSession sess,
     }
     flash_v100_o_epilogue_d256_kernel<<<
         static_cast<unsigned int>((m_rows + 7) / 8), 256, 0, cu_stream>>>(
-        o_acc, l_acc, static_cast<__half*>(desc->output), m_rows, gqa_ratio,
-        kv_head, desc->num_q_heads, desc->num_kv_heads);
+        o_acc, l_acc, gate, static_cast<__half*>(desc->output), m_rows,
+        gqa_ratio, kv_head, desc->num_q_heads, desc->num_kv_heads);
   }
 
   OnecatStatus st = onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_paged_attention(prefill_d256_cublaslt)");
   if (st != ONECAT_OK) return st;
+  if (gate != nullptr) gate_applied = true;
   ran_fast = true;
   return ONECAT_OK;
 }
@@ -1398,13 +1402,14 @@ OnecatStatus try_cublaslt_prefill_d256(OnecatSession sess,
 template <OnecatKvCodec kCodec>
 OnecatStatus try_launch_paged_prefill_d256_impl(OnecatSession sess,
                                                 const OnecatPagedAttnDesc* desc,
-                                                int cur_dev,
+                                                const __half* gate,
+                                                bool& gate_applied, int cur_dev,
                                                 cudaStream_t cu_stream,
                                                 bool& handled) {
   handled = false;
   bool ran_v37 = false;
   OnecatStatus vst = onecat::paged_attn_detail::try_launch_v37_prefill_d256(
-      desc, cu_stream, ran_v37);
+      desc, gate, gate_applied, cu_stream, ran_v37);
   if (vst != ONECAT_OK) {
     return vst;
   }
@@ -1414,7 +1419,7 @@ OnecatStatus try_launch_paged_prefill_d256_impl(OnecatSession sess,
   }
   bool ran_fast = false;
   OnecatStatus fst = try_cublaslt_prefill_d256<kCodec>(
-      sess, desc, cur_dev, cu_stream, ran_fast);
+      sess, desc, gate, gate_applied, cur_dev, cu_stream, ran_fast);
   if (fst != ONECAT_OK) {
     return fst;
   }
@@ -1438,11 +1443,12 @@ OnecatStatus try_launch_paged_prefill_d256_impl(OnecatSession sess,
             static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
             static_cast<const float*>(desc->k_scales),
             static_cast<const float*>(desc->v_scales), desc->block_table,
-            desc->seq_lens, desc->query_start_loc,
+            desc->seq_lens, desc->query_start_loc, gate,
             static_cast<__half*>(desc->output), desc->max_blocks_per_seq,
             desc->num_q_heads, desc->num_kv_heads, desc->block_size,
             compute_pow2_shift(desc->block_size), desc->sliding_window,
             desc->softmax_scale, desc->is_causal);
+    if (gate != nullptr) gate_applied = true;
     handled = true;
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_paged_attention(prefill_d256_bm96_bn32)");
@@ -1453,13 +1459,25 @@ OnecatStatus try_launch_paged_prefill_d256_impl(OnecatSession sess,
 }  // namespace
 
 namespace onecat::paged_attn_detail {
-OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess, const OnecatPagedAttnDesc* desc,
-                                           int cur_dev, cudaStream_t cu_stream, bool& handled) {
+OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess,
+                                           const OnecatPagedAttnDesc* desc,
+                                           const __half* gate,
+                                           bool& gate_applied, int cur_dev,
+                                           cudaStream_t cu_stream,
+                                           bool& handled) {
   switch (desc->kv_codec) {
-    case ONECAT_KV_FP16: return try_launch_paged_prefill_d256_impl<ONECAT_KV_FP16>(sess, desc, cur_dev, cu_stream, handled);
-    case ONECAT_KV_INT8_PER_TOKEN_HEAD: return try_launch_paged_prefill_d256_impl<ONECAT_KV_INT8_PER_TOKEN_HEAD>(sess, desc, cur_dev, cu_stream, handled);
-    case ONECAT_KV_FP8_E4M3: return try_launch_paged_prefill_d256_impl<ONECAT_KV_FP8_E4M3>(sess, desc, cur_dev, cu_stream, handled);
-    case ONECAT_KV_TQ4_NC: return onecat::paged_attn_detail::try_launch_v37_prefill_d256(desc, cu_stream, handled);
+    case ONECAT_KV_FP16:
+      return try_launch_paged_prefill_d256_impl<ONECAT_KV_FP16>(
+          sess, desc, gate, gate_applied, cur_dev, cu_stream, handled);
+    case ONECAT_KV_INT8_PER_TOKEN_HEAD:
+      return try_launch_paged_prefill_d256_impl<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
+          sess, desc, gate, gate_applied, cur_dev, cu_stream, handled);
+    case ONECAT_KV_FP8_E4M3:
+      return try_launch_paged_prefill_d256_impl<ONECAT_KV_FP8_E4M3>(
+          sess, desc, gate, gate_applied, cur_dev, cu_stream, handled);
+    case ONECAT_KV_TQ4_NC:
+      return onecat::paged_attn_detail::try_launch_v37_prefill_d256(
+          desc, gate, gate_applied, cu_stream, handled);
     default:
       onecat::detail::set_last_error("onecat_paged_attention: unsupported kv_codec");
       return ONECAT_ERR_UNSUPPORTED;

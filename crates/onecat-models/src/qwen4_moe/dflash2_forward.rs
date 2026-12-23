@@ -60,7 +60,7 @@ impl Qwen4MoeRank {
             && (8 % k1) == 0
             && s.conv_taps == 2
             && s.conv_group_size == 16
-            && (num_tokens % 8) == 0
+            && (num_tokens % (k1 as i32)) == 0
             && p2p_ll.is_some();
 
         const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
@@ -90,7 +90,7 @@ impl Qwen4MoeRank {
         )?;
 
         // 2. Execute 5 DFlash2 layers (exact dflash_sm70 BF16-RNE + causal SWA=2048 attn + grouped conv + SwiGLU)
-        let kv_codec_kind = super::buffers::effective_df_kv_codec(sh.kv_arena.kv_codec_kind);
+        let kv_codec_kind = s.kv_codec_kind;
         let kv_codec = kv_codec_kind.to_ffi();
         let (df_kv_bytes, df_scale_off, _) = super::buffers::df_kv_buffer_layout(
             s.kv_blocks,

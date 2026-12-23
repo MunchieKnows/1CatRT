@@ -543,15 +543,21 @@ pub(super) fn alloc_kv_and_gdn_caches(
         prefill_lane_reserve_bytes,
         min_kv_tokens_for_ctx: plan.max_context,
     });
-    // Keep prefix snapshot and lane reservations unchanged. Only the main arena scales
-    // with context when a rank owns an independent per-sequence draft window.
+    // Decouple DFlash2's 2048-token sliding window into its own FP16 ring (compatible with
+    // both Main Path and Same-GPU Mini-PD PrefillLane, restoring Volta HMMA884 draft attention
+    // and fused 5-layer MTP_SYNC even under `--kv-codec int8` while expanding main KV capacity).
+    let df_ring_per_block = if let Some(meta) = df_meta_early {
+        let df_num_layers = meta[0] as usize;
+        let df_kv_heads_total = meta[4] as usize;
+        let df_head_dim = meta[5] as usize;
+        let df_local_kv = (df_kv_heads_total / tp_size).max(1);
+        df_num_layers * 2 * (block_size as usize) * df_local_kv * df_head_dim * 2
+    } else {
+        0
+    };
     let df_ring = df_meta_early
         .and_then(|m| {
-            if plan.prefill_lane.enabled
-                || plan.pp_size != 1
-                || !has_qsa_indexer
-                || num_gdn_layers == 0
-            {
+            if plan.pp_size != 1 || !has_qsa_indexer || num_gdn_layers == 0 {
                 return None;
             }
             super::dflash2_ring::Layout::new(
@@ -564,7 +570,8 @@ pub(super) fn alloc_kv_and_gdn_caches(
         .filter(|r| r.blocks() < budget.total_kv_blocks);
     if let Some(r) = df_ring {
         let table_bytes = spec_rbuf_nmax * (plan.max_context.div_ceil(block_size as usize) + 1) * 4;
-        let reserved = r.blocks() * df_kv_per_block + table_bytes + max_step_tokens * 4 + 65536;
+        let reserved =
+            r.blocks() * df_ring_per_block + table_bytes + max_step_tokens * 4 + 65536;
         budget.avail_kv_bytes = budget.avail_kv_bytes.saturating_sub(reserved);
         budget.total_per_block -= df_kv_per_block;
         budget.total_kv_blocks = (budget.avail_kv_bytes / budget.total_per_block)
@@ -574,6 +581,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
                 window = r.window,
                 draft_blocks = r.blocks(),
                 reserved,
+                df_ring_codec = "fp16",
                 "DFlash2 sliding KV ring"
             );
         }

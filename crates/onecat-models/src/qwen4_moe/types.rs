@@ -328,6 +328,10 @@ pub(super) struct DFlash2LayerWeights {
 /// (`Send + Sync`, shared via `Arc<Qwen4DFlash2Shared>` between Main Path and Prefill Lane).
 pub(super) struct Qwen4DFlash2Shared {
     pub(super) kv_blocks: usize,
+    pub(super) kv_codec_kind: onecat_plan::KvCodecKind,
+    pub(super) ring_layout: Option<super::dflash2_ring::Layout>,
+    pub(super) ring_parts: [(usize, usize); 2],
+    pub(super) ring_active: usize,
     pub(super) steps: usize,
     pub(super) max_batch: usize,
     pub(super) num_layers: usize,
@@ -363,6 +367,8 @@ pub(super) struct Qwen4DFlash2CtxScratch {
     pub(super) d_ctx_hidden: DeviceBuffer,
     pub(super) d_draft_k: DeviceBuffer,
     pub(super) d_draft_v: DeviceBuffer,
+    pub(super) d_ring_prefill_slots: Option<DeviceBuffer>,
+    pub(super) h_ring_prefill_slots: Option<PinnedBuf<i32>>,
     pub(super) ctx_chunk_cap: usize,
 }
 
@@ -380,12 +386,22 @@ impl Qwen4DFlash2CtxScratch {
         for _ in 0..shared.target_layer_ids.len() {
             d_aux_taps.push(sess.alloc_buffer(max_tokens * h * 2)?);
         }
+        let (d_ring_prefill_slots, h_ring_prefill_slots) = if shared.ring_layout.is_some() {
+            (
+                Some(sess.alloc_buffer(max_tokens * 4)?),
+                Some(PinnedBuf::filled(max_tokens, -1i32)?),
+            )
+        } else {
+            (None, None)
+        };
         Ok(Self {
             d_aux_taps,
             d_aux_cat: sess.alloc_buffer(cap * shared.target_layer_ids.len() * h * 2)?,
             d_ctx_hidden: sess.alloc_buffer(cap * h * 2)?,
             d_draft_k: sess.alloc_buffer(cap * df_kv_dim * 2)?,
             d_draft_v: sess.alloc_buffer(cap * df_kv_dim * 2)?,
+            d_ring_prefill_slots,
+            h_ring_prefill_slots,
             ctx_chunk_cap: cap,
         })
     }

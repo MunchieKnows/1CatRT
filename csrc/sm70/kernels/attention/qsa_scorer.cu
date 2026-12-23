@@ -37,7 +37,7 @@ using onecat::sm70::warp_reduce_sum;
       : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
 
 template <bool kGatedSkip, bool kSharded = false>
-__global__ __launch_bounds__(128, 3) void qsa_score_4h_128d_hmma_kernel(
+__global__ __launch_bounds__(128, 4) void qsa_score_4h_128d_hmma_kernel(
     const __half* __restrict__ q_idx, const __half* __restrict__ k_idx_cache,
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ token_to_seq,
@@ -112,263 +112,184 @@ __global__ __launch_bounds__(128, 3) void qsa_score_4h_128d_hmma_kernel(
     }
   }
 
-  if (same_seq) {
-    const int32_t visible = max_vis;
-    const int32_t* seq_blocks =
-        (seq0 >= 0) ? (block_table + static_cast<int64_t>(seq0) * max_pages)
-                    : nullptr;
-    const int key_sub = lane >> 2;  // 0..7
-    const int vec_sub = lane & 3;   // 0..3
+  const int key_sub = lane >> 2;  // 0..7
+  const int vec_sub = lane & 3;   // 0..3
+  const int quad = (lane >> 2) & 3;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int qhead = quad * 8 + r;
+  const int qrow = qhead >> 2;
 
-    auto load_tile_keys = [&](int32_t blk_x, uint4 (&kv_out)[4],
-                              int& valid_out) {
-      const int32_t col_k = to_global_blk(blk_x) * 32 + warp * 8 + key_sub;
-      int ok = 0;
-      if (col_k < visible && seq_blocks != nullptr) {
-        const int32_t lp =
-            (page_shift >= 0) ? (col_k >> page_shift) : (col_k / page_size);
-        const int32_t po =
-            (page_shift >= 0) ? (col_k & page_mask) : (col_k - lp * page_size);
-        const int32_t phys = (lp < max_pages) ? __ldg(seq_blocks + lp) : -1;
-        if (phys >= 0) {
-          ok = 1;
-          const __half* kp =
-              k_idx_cache +
-              (static_cast<int64_t>(phys) * page_size + po) * kDim;
-#pragma unroll
-          for (int p4 = 0; p4 < 4; ++p4) {
-            const int d8 = (p4 * 4 + vec_sub) * 8;
-            kv_out[p4] = __ldg(reinterpret_cast<const uint4*>(kp + d8));
-          }
-        }
-      }
-      valid_out = ok;
-      if (!ok) {
-#pragma unroll
-        for (int p4 = 0; p4 < 4; ++p4) {
-          kv_out[p4] = make_uint4(0u, 0u, 0u, 0u);
-        }
-      }
-    };
-
-    // Issue Tile-0 cold-HBM K loads before staging s_q (persistent across all
-    // column tiles assigned to this CTA!).
-    uint4 kv[4];
-    int kv_valid = 0;
-    const bool has_vis_tile0 = (to_global_blk(start_blk) * 32 < visible);
-    if (has_vis_tile0) {
-      load_tile_keys(start_blk, kv, kv_valid);
-    }
-
-    // Load up to 8x4 = 32 Q heads [32, 128] into s_q ONCE per CTA!
-    if (has_vis_tile0) {
-      const int total_q_u4 = tm * 4 * 16;  // <= 512
-      for (int idx = tid; idx < total_q_u4; idx += 128) {
-        const int qh_all = idx >> 4;
-        const int d8 = (idx & 15) * 8;
-        const __half* qp =
-            q_idx + static_cast<int64_t>(row_base * 4 + qh_all) * kDim + d8;
-        *reinterpret_cast<uint4*>(&s_q[qh_all][d8]) =
-            __ldg(reinterpret_cast<const uint4*>(qp));
-      }
-      __syncthreads();
-    }
-
-    const int quad = (lane >> 2) & 3;
-    const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-    const int qhead = quad * 8 + r;
-    const int qrow = qhead >> 2;
-    const int32_t vis_tiles = to_local_vis_tiles(visible);
-    const int32_t loop_tiles = kGatedSkip ? vis_tiles : local_col_tiles;
-
-    // Persistent column-tile loop: each warp owns its own s_k[warp], so only
-    // __syncwarp() is needed per tile (zero __syncthreads() in loop!).
-    for (int32_t blk_x = start_blk; blk_x < loop_tiles; blk_x += blk_step) {
-      const int32_t g_col_base = to_global_blk(blk_x) * 32;
-      const int32_t l_col_base = blk_x * 32;
-      if (g_col_base >= visible) {
-        // Only reached when !kGatedSkip: fill out-of-range scores with -INF.
-        for (int idx = tid; idx < tm * 32; idx += 128) {
-          const int rloc = idx >> 5;
-          const int32_t off = idx & 31;
-          if (g_col_base + off < total_cols) {
-            out_scores[static_cast<int64_t>(row_base + rloc) * out_stride +
-                       l_col_base + off] = -INFINITY;
-          }
-        }
-        continue;
-      }
-
-      const bool key_valid = (__shfl_sync(0xffffffffu, kv_valid, r * 4) != 0);
-#pragma unroll
-      for (int p4 = 0; p4 < 4; ++p4) {
-        const int d8 = (p4 * 4 + vec_sub) * 8;
-        *reinterpret_cast<uint4*>(&s_k[warp][key_sub][d8]) = kv[p4];
-      }
-      __syncwarp();
-
-      uint4 kv_next[4];
-      int kv_valid_next = 0;
-      const int32_t next_blk_x = blk_x + blk_step;
-      if (next_blk_x < vis_tiles) {
-        load_tile_keys(next_blk_x, kv_next, kv_valid_next);
-      }
-
-      float acc[8] = {};
-#pragma unroll
-      for (int g = 0; g < 8; ++g) {
-        const uint4 a = *reinterpret_cast<const uint4*>(&s_k[warp][r][g * 16]);
-        const uint4 b =
-            *reinterpret_cast<const uint4*>(&s_k[warp][r][g * 16 + 8]);
-        uint4 lo = make_uint4(0u, 0u, 0u, 0u), hi = lo;
-        if (qrow < tm) {
-          lo = *reinterpret_cast<const uint4*>(&s_q[qhead][g * 16]);
-          hi = *reinterpret_cast<const uint4*>(&s_q[qhead][g * 16 + 8]);
-        }
-        QSA_SCORER_MMA(acc, a.x, a.y, lo.x, lo.y);
-        QSA_SCORER_MMA(acc, a.z, a.w, lo.z, lo.w);
-        QSA_SCORER_MMA(acc, b.x, b.y, hi.x, hi.y);
-        QSA_SCORER_MMA(acc, b.z, b.w, hi.z, hi.w);
-      }
-
-#pragma unroll
-      for (int p = 0; p < 2; ++p) {
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-          const int i = p * 4 + k * 2;
-          const float h0 = fmaxf(acc[i], 0.0f);
-          const float h1 = fmaxf(acc[i + 1], 0.0f);
-          const float h2 = __shfl_xor_sync(0xffffffffu, h0, 2);
-          const float h3 = __shfl_xor_sync(0xffffffffu, h1, 2);
-          const float sum = __fadd_rn(__fadd_rn(__fadd_rn(h0, h1), h2), h3);
-          const int local = quad * 2 + p;
-          const int32_t col_in_tile =
-              warp * 8 + k * 2 + ((lane & 16) ? 4 : 0) + (lane & 1);
-          const int32_t g_col = g_col_base + col_in_tile;
-          const int32_t l_col = l_col_base + col_in_tile;
-          const int key_lane = (lane & ~3) | (k * 2 + (lane & 1));
-          const bool valid =
-              __shfl_sync(0xffffffffu, static_cast<int>(key_valid), key_lane);
-          if ((lane & 2) == 0 && local < tm && g_col < total_cols) {
-            if constexpr (kGatedSkip) {
-              if (g_col < visible) {
-                out_scores[static_cast<int64_t>(row_base + local) * out_stride +
-                           l_col] = valid ? sum : -INFINITY;
-              }
-            } else {
-              out_scores[static_cast<int64_t>(row_base + local) * out_stride +
-                         l_col] = (g_col < visible && valid) ? sum : -INFINITY;
-            }
-          }
-        }
-      }
-
-      if (next_blk_x < vis_tiles) {
-        __syncwarp();
-#pragma unroll
-        for (int p4 = 0; p4 < 4; ++p4) kv[p4] = kv_next[p4];
-        kv_valid = kv_valid_next;
+  // Unified HMMA884 segment loop:
+  //   - same_seq == true: runs 1 single segment [0, tm) (zero extra work!).
+  //   - same_seq == false (C=2..4 Dynamic-K K=1/3): runs each contiguous
+  //     same-sequence sub-run through the exact same HMMA884 TensorCore loop.
+  for (int32_t seg_beg = 0; seg_beg < tm;) {
+    const int32_t seg_seq = same_seq ? seq0 : __ldg(token_to_seq + row_base + seg_beg);
+    int32_t seg_end = same_seq ? tm : (seg_beg + 1);
+    if (!same_seq) {
+      while (seg_end < tm && __ldg(token_to_seq + row_base + seg_end) == seg_seq) {
+        ++seg_end;
       }
     }
-    return;
-  }
-
-  // Fallback for heterogeneous row-groups (different sequences within 8 rows).
-  for (int rloc = 0; rloc < tm; ++rloc) {
-    const int32_t row = row_base + rloc;
-    const int32_t seq = __ldg(token_to_seq + row);
-    const int32_t raw_v = (seq >= 0) ? __ldg(seq_lens + seq) : 0;
-    const int32_t visible =
-        (raw_v < 0) ? 0 : ((raw_v > total_cols) ? total_cols : raw_v);
+    const int32_t seg_row_base = row_base + seg_beg;
+    const int32_t seg_tm = seg_end - seg_beg;
+    const int32_t visible = same_seq ? max_vis : [&]() {
+      const int32_t raw_v = (seg_seq >= 0) ? __ldg(seq_lens + seg_seq) : 0;
+      return (raw_v < 0) ? 0 : ((raw_v > total_cols) ? total_cols : raw_v);
+    }();
+    bool skip_seg = false;
     if constexpr (kGatedSkip) {
       if (visible <= min_sparse_cblocks ||
           to_global_blk(start_blk) * 32 >= visible) {
-        continue;
+        skip_seg = true;
       }
     }
-    const __half* q_row = q_idx + static_cast<int64_t>(row) * (4 * kDim);
-    const uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_row) + tid);
-    *reinterpret_cast<uint2*>(&s_q[0][0] + tid * 4) = qv;
-    __syncthreads();
-
-    const int32_t* seq_blocks =
-        (seq >= 0) ? (block_table + static_cast<int64_t>(seq) * max_pages)
-                   : nullptr;
-    float* out_row = out_scores + static_cast<int64_t>(row) * out_stride;
-    const uint2 q0_r = *reinterpret_cast<const uint2*>(&s_q[0][0] + lane * 4);
-    const uint2 q1_r =
-        *reinterpret_cast<const uint2*>(&s_q[0][0] + kDim + lane * 4);
-    const uint2 q2_r =
-        *reinterpret_cast<const uint2*>(&s_q[0][0] + 2 * kDim + lane * 4);
-    const uint2 q3_r =
-        *reinterpret_cast<const uint2*>(&s_q[0][0] + 3 * kDim + lane * 4);
-    const half2 q0_01 = *reinterpret_cast<const half2*>(&q0_r.x);
-    const half2 q0_23 = *reinterpret_cast<const half2*>(&q0_r.y);
-    const half2 q1_01 = *reinterpret_cast<const half2*>(&q1_r.x);
-    const half2 q1_23 = *reinterpret_cast<const half2*>(&q1_r.y);
-    const half2 q2_01 = *reinterpret_cast<const half2*>(&q2_r.x);
-    const half2 q2_23 = *reinterpret_cast<const half2*>(&q2_r.y);
-    const half2 q3_01 = *reinterpret_cast<const half2*>(&q3_r.x);
-    const half2 q3_23 = *reinterpret_cast<const half2*>(&q3_r.y);
-
-    const int32_t vis_tiles = to_local_vis_tiles(visible);
-    const int32_t loop_tiles = kGatedSkip ? vis_tiles : local_col_tiles;
-    for (int32_t blk_x = start_blk; blk_x < loop_tiles; blk_x += blk_step) {
-      const int32_t g_col_base = to_global_blk(blk_x) * 32;
-      const int32_t l_col_base = blk_x * 32;
+    if (!skip_seg) {
+      const int32_t* seq_blocks =
+          (seg_seq >= 0) ? (block_table + static_cast<int64_t>(seg_seq) * max_pages)
+                         : nullptr;
+      auto load_tile_keys = [&](int32_t blk_x, uint4 (&kv_out)[4],
+                                int& valid_out) {
+        const int32_t col_k = to_global_blk(blk_x) * 32 + warp * 8 + key_sub;
+        int ok = 0;
+        if (col_k < visible && seq_blocks != nullptr) {
+          const int32_t lp =
+              (page_shift >= 0) ? (col_k >> page_shift) : (col_k / page_size);
+          const int32_t po =
+              (page_shift >= 0) ? (col_k & page_mask) : (col_k - lp * page_size);
+          const int32_t phys = (lp < max_pages) ? __ldg(seq_blocks + lp) : -1;
+          if (phys >= 0) {
+            ok = 1;
+            const __half* kp =
+                k_idx_cache +
+                (static_cast<int64_t>(phys) * page_size + po) * kDim;
 #pragma unroll
-      for (int step = 0; step < 8; ++step) {
-        const int32_t col_in_tile = step * 4 + warp;
-        const int32_t g_col = g_col_base + col_in_tile;
-        const int32_t l_col = l_col_base + col_in_tile;
-        if (g_col >= total_cols) continue;
-        if (g_col >= visible || seq_blocks == nullptr) {
-          if constexpr (!kGatedSkip) {
-            if (lane == 0) out_row[l_col] = -INFINITY;
+            for (int p4 = 0; p4 < 4; ++p4) {
+              const int d8 = (p4 * 4 + vec_sub) * 8;
+              kv_out[p4] = __ldg(reinterpret_cast<const uint4*>(kp + d8));
+            }
+          }
+        }
+        valid_out = ok;
+        if (!ok) {
+#pragma unroll
+          for (int p4 = 0; p4 < 4; ++p4) {
+            kv_out[p4] = make_uint4(0u, 0u, 0u, 0u);
+          }
+        }
+      };
+
+      uint4 kv[4];
+      int kv_valid = 0;
+      const bool has_vis_tile0 = (to_global_blk(start_blk) * 32 < visible);
+      if (has_vis_tile0) {
+        load_tile_keys(start_blk, kv, kv_valid);
+        const int total_q_u4 = seg_tm * 4 * 16;  // <= 512
+        for (int idx = tid; idx < total_q_u4; idx += 128) {
+          const int qh_all = idx >> 4;
+          const int d8 = (idx & 15) * 8;
+          const __half* qp =
+              q_idx + static_cast<int64_t>(seg_row_base * 4 + qh_all) * kDim + d8;
+          *reinterpret_cast<uint4*>(&s_q[qh_all][d8]) =
+              __ldg(reinterpret_cast<const uint4*>(qp));
+        }
+        __syncthreads();
+      }
+
+      const int32_t vis_tiles = to_local_vis_tiles(visible);
+      const int32_t loop_tiles = kGatedSkip ? vis_tiles : local_col_tiles;
+
+      for (int32_t blk_x = start_blk; blk_x < loop_tiles; blk_x += blk_step) {
+        const int32_t g_col_base = to_global_blk(blk_x) * 32;
+        const int32_t l_col_base = blk_x * 32;
+        if (g_col_base >= visible) {
+          for (int idx = tid; idx < seg_tm * 32; idx += 128) {
+            const int rloc = idx >> 5;
+            const int32_t off = idx & 31;
+            if (g_col_base + off < total_cols) {
+              out_scores[static_cast<int64_t>(seg_row_base + rloc) * out_stride +
+                         l_col_base + off] = -INFINITY;
+            }
           }
           continue;
         }
-        const int32_t lp =
-            (page_shift >= 0) ? (g_col >> page_shift) : (g_col / page_size);
-        const int32_t po =
-            (page_shift >= 0) ? (g_col & page_mask) : (g_col - lp * page_size);
-        const int32_t phys = __ldg(seq_blocks + lp);
-        if (phys < 0) {
-          if (lane == 0) out_row[l_col] = -INFINITY;
-          continue;
+
+        const bool key_valid = (__shfl_sync(0xffffffffu, kv_valid, r * 4) != 0);
+#pragma unroll
+        for (int p4 = 0; p4 < 4; ++p4) {
+          const int d8 = (p4 * 4 + vec_sub) * 8;
+          *reinterpret_cast<uint4*>(&s_k[warp][key_sub][d8]) = kv[p4];
         }
-        const int64_t k_off =
-            (static_cast<int64_t>(phys) * page_size + po) * kDim + lane * 4;
-        const uint2 kv =
-            __ldg(reinterpret_cast<const uint2*>(k_idx_cache + k_off));
-        const half2 k01 = *reinterpret_cast<const half2*>(&kv.x);
-        const half2 k23 = *reinterpret_cast<const half2*>(&kv.y);
-        const float k0 = __low2float(k01), k1 = __high2float(k01);
-        const float k2 = __low2float(k23), k3 = __high2float(k23);
-        float d0 = warp_reduce_sum(
-            fmaf(__low2float(q0_01), k0,
-                 fmaf(__high2float(q0_01), k1,
-                      fmaf(__low2float(q0_23), k2, __high2float(q0_23) * k3))));
-        float d1 = warp_reduce_sum(
-            fmaf(__low2float(q1_01), k0,
-                 fmaf(__high2float(q1_01), k1,
-                      fmaf(__low2float(q1_23), k2, __high2float(q1_23) * k3))));
-        float d2 = warp_reduce_sum(
-            fmaf(__low2float(q2_01), k0,
-                 fmaf(__high2float(q2_01), k1,
-                      fmaf(__low2float(q2_23), k2, __high2float(q2_23) * k3))));
-        float d3 = warp_reduce_sum(
-            fmaf(__low2float(q3_01), k0,
-                 fmaf(__high2float(q3_01), k1,
-                      fmaf(__low2float(q3_23), k2, __high2float(q3_23) * k3))));
-        if (lane == 0) {
-          out_row[l_col] =
-              ((fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f)) + fmaxf(d2, 0.0f)) +
-              fmaxf(d3, 0.0f);
+        __syncwarp();
+
+        uint4 kv_next[4];
+        int kv_valid_next = 0;
+        const int32_t next_blk_x = blk_x + blk_step;
+        if (next_blk_x < vis_tiles) {
+          load_tile_keys(next_blk_x, kv_next, kv_valid_next);
+        }
+
+        float acc[8] = {};
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+          const uint4 a = *reinterpret_cast<const uint4*>(&s_k[warp][r][g * 16]);
+          const uint4 b =
+              *reinterpret_cast<const uint4*>(&s_k[warp][r][g * 16 + 8]);
+          uint4 lo = make_uint4(0u, 0u, 0u, 0u), hi = lo;
+          if (qrow < seg_tm) {
+            lo = *reinterpret_cast<const uint4*>(&s_q[qhead][g * 16]);
+            hi = *reinterpret_cast<const uint4*>(&s_q[qhead][g * 16 + 8]);
+          }
+          QSA_SCORER_MMA(acc, a.x, a.y, lo.x, lo.y);
+          QSA_SCORER_MMA(acc, a.z, a.w, lo.z, lo.w);
+          QSA_SCORER_MMA(acc, b.x, b.y, hi.x, hi.y);
+          QSA_SCORER_MMA(acc, b.z, b.w, hi.z, hi.w);
+        }
+
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {
+            const int i = p * 4 + k * 2;
+            const float h0 = fmaxf(acc[i], 0.0f);
+            const float h1 = fmaxf(acc[i + 1], 0.0f);
+            const float h2 = __shfl_xor_sync(0xffffffffu, h0, 2);
+            const float h3 = __shfl_xor_sync(0xffffffffu, h1, 2);
+            const float sum = __fadd_rn(__fadd_rn(__fadd_rn(h0, h1), h2), h3);
+            const int local = quad * 2 + p;
+            const int32_t col_in_tile =
+                warp * 8 + k * 2 + ((lane & 16) ? 4 : 0) + (lane & 1);
+            const int32_t g_col = g_col_base + col_in_tile;
+            const int32_t l_col = l_col_base + col_in_tile;
+            const int key_lane = (lane & ~3) | (k * 2 + (lane & 1));
+            const bool valid =
+                __shfl_sync(0xffffffffu, static_cast<int>(key_valid), key_lane);
+            if ((lane & 2) == 0 && local < seg_tm && g_col < total_cols) {
+              if constexpr (kGatedSkip) {
+                if (g_col < visible) {
+                  out_scores[static_cast<int64_t>(seg_row_base + local) *
+                                 out_stride +
+                             l_col] = valid ? sum : -INFINITY;
+                }
+              } else {
+                out_scores[static_cast<int64_t>(seg_row_base + local) *
+                               out_stride +
+                           l_col] = (g_col < visible && valid) ? sum : -INFINITY;
+              }
+            }
+          }
+        }
+
+        if (next_blk_x < vis_tiles) {
+          __syncwarp();
+#pragma unroll
+          for (int p4 = 0; p4 < 4; ++p4) kv[p4] = kv_next[p4];
+          kv_valid = kv_valid_next;
         }
       }
     }
-    __syncthreads();
+    if (seg_end < tm) __syncthreads();
+    seg_beg = seg_end;
   }
 }
 

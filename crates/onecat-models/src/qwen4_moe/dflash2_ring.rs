@@ -43,7 +43,7 @@ impl Layout {
         (self.blocks() - 1) as i32
     }
 
-    fn prefill(
+    pub(super) fn prefill(
         self,
         input: &StepInput,
         pool: &crate::blocks::HybridGdnPool,
@@ -183,21 +183,18 @@ fn active_slot(input: &StepInput, i: usize, pool: &HybridGdnPool, active: usize)
     Ok(slot as usize)
 }
 
-impl Ring {
-    fn bytes(&self, s: &Qwen4DFlash2Shared) -> usize {
-        self.layout.pages * (self.parts[0].1 + self.parts[1].1) * 2 * s.num_layers
-    }
-    fn visit(
-        &self,
+impl Layout {
+    pub(super) fn visit_shared(
+        self,
         s: &Qwen4DFlash2Shared,
         mut op: impl FnMut(&DeviceBuffer, usize, usize) -> Result<()>,
     ) -> Result<()> {
         for buf in s.k_caches.iter().chain(&s.v_caches) {
-            for (off, width) in self.parts {
+            for (off, width) in s.ring_parts {
                 if width > 0 {
-                    let bytes = width * self.layout.pages;
+                    let bytes = width * self.pages;
                     ensure!(
-                        off + bytes * self.layout.slots <= buf.len(),
+                        off + bytes * self.slots <= buf.len(),
                         "draft checkpoint layout"
                     );
                     op(buf, off, bytes)?;
@@ -207,8 +204,8 @@ impl Ring {
         Ok(())
     }
 
-    pub fn sync_prefix(
-        &self,
+    pub(super) fn sync_prefix_shared(
+        self,
         s: &Qwen4DFlash2Shared,
         pool: &HybridGdnPool,
         input: &StepInput,
@@ -216,13 +213,13 @@ impl Ring {
         restore: bool,
         stream: OnecatStream,
     ) -> Result<()> {
+        let active = s.ring_active;
         if restore {
-            // No stale bytes from an earlier owner may enter a short disk snapshot.
             for (i, &slot) in input.state_slots.iter().enumerate() {
                 if input.reset_state_slots.contains(&slot) {
-                    let dst = active_slot(input, i, pool, self.active)?;
-                    ensure!(dst < self.layout.slots, "draft reset exceeds ring");
-                    self.visit(s, |buf, off, n| {
+                    let dst = active_slot(input, i, pool, active)?;
+                    ensure!(dst < self.slots, "draft reset exceeds ring");
+                    self.visit_shared(s, |buf, off, n| {
                         mem::memset_async(
                             DeviceMutPtr::from_buf_offset(buf, off + dst * n),
                             0,
@@ -240,10 +237,10 @@ impl Ring {
                 .iter()
                 .position(|&v| v == seq)
                 .ok_or_else(|| anyhow::anyhow!("missing draft checkpoint row"))?;
-            let live = active_slot(input, i, pool, self.active)?;
-            let saved = self.active + physical(pool, prefix)?;
+            let live = active_slot(input, i, pool, active)?;
+            let saved = active + physical(pool, prefix)?;
             ensure!(
-                live < self.layout.slots && saved < self.layout.slots && live != saved,
+                live < self.slots && saved < self.slots && live != saved,
                 "draft prefix slot collision"
             );
             let (src, dst) = if restore {
@@ -251,7 +248,7 @@ impl Ring {
             } else {
                 (live, saved)
             };
-            self.visit(s, |buf, off, n| {
+            self.visit_shared(s, |buf, off, n| {
                 mem::memcpy_d2d_async(
                     DeviceMutPtr::from_buf_offset(buf, off + dst * n),
                     DevicePtr::from_buf_offset(buf, off + src * n),
@@ -261,6 +258,32 @@ impl Ring {
             })?;
         }
         Ok(())
+    }
+}
+
+impl Ring {
+    fn bytes(&self, s: &Qwen4DFlash2Shared) -> usize {
+        self.layout.pages * (self.parts[0].1 + self.parts[1].1) * 2 * s.num_layers
+    }
+    fn visit(
+        &self,
+        s: &Qwen4DFlash2Shared,
+        op: impl FnMut(&DeviceBuffer, usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        self.layout.visit_shared(s, op)
+    }
+
+    pub fn sync_prefix(
+        &self,
+        s: &Qwen4DFlash2Shared,
+        pool: &HybridGdnPool,
+        input: &StepInput,
+        copies: &[(i32, i32)],
+        restore: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.layout
+            .sync_prefix_shared(s, pool, input, copies, restore, stream)
     }
 }
 impl Qwen4MoeRank {

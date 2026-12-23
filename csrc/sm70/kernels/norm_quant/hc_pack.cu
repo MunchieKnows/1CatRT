@@ -273,13 +273,13 @@ __global__ __launch_bounds__(256, 4) void hc_up_mix_m8_packed_kernel(
 // halves, instead of one full weight pass per 8 rows. Same arithmetic per row as the M8 kernels
 // (bit-identical). Fewer CTAs per SM than M8 leave enough registers for lmem == 0; down + up on a
 // V100-PCIE inside a CUDA Graph: 2 x M8 33.4 us -> 23.3 us.
-__device__ float g_hc_down16_part[4][33][16][8];
-__device__ unsigned g_hc_down16_cnt[33];
+__device__ float g_hc_down16_part[2][4][33][16][8];
+__device__ unsigned g_hc_down16_cnt[2][33];
 
 __global__ __launch_bounds__(256, 3) void hc_down_silu_inj_m16_packed_kernel(
     const __half* __restrict__ x_normed,
     const __half* __restrict__ w_down_packed, __half* __restrict__ out_lora,
-    __half* __restrict__ out_inj, int m) {
+    __half* __restrict__ out_inj, int total_m) {
   constexpr int kK = 8192;
   constexpr int kGroups = 512;
   constexpr int kLora = 256;
@@ -298,10 +298,18 @@ __global__ __launch_bounds__(256, 3) void hc_down_silu_inj_m16_packed_kernel(
   const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int tile = static_cast<int>(blockIdx.x);
   const int sz = static_cast<int>(blockIdx.y);
+  const int rz = static_cast<int>(blockIdx.z);
+  const int row_off = rz * 16;
+  const int m = min(16, total_m - row_off);
+  if (m <= 0) return;
   const bool is_inj = (tile == 32);
 
   const int begin = sz * 128 + split * 4;
-  const __half* x_base = x_normed;
+  const __half* x_base = x_normed + static_cast<size_t>(row_off) * kK;
+  __half* lora_row = out_lora + static_cast<size_t>(row_off) * kLora;
+  __half* inj_row =
+      (out_inj != nullptr) ? (out_inj + static_cast<size_t>(row_off) * 4)
+                           : nullptr;
   constexpr int kXK = kK;
 
   float accum[2][2][8] = {};
@@ -348,18 +356,18 @@ __global__ __launch_bounds__(256, 3) void hc_down_silu_inj_m16_packed_kernel(
     }
     asm volatile("st.global.cg.f32 [%0], %1;"
                  :
-                 : "l"(&g_hc_down16_part[sz][tile][rr][cc]), "f"(sum)
+                 : "l"(&g_hc_down16_part[rz][sz][tile][rr][cc]), "f"(sum)
                  : "memory");
   }
   __threadfence();
   __syncthreads();
   if (tid == 0) {
-    const unsigned prev = atomicAdd(&g_hc_down16_cnt[tile], 1u);
+    const unsigned prev = atomicAdd(&g_hc_down16_cnt[rz][tile], 1u);
     const bool last = (prev == static_cast<unsigned>(kSplitZ - 1));
     if (last) {
       asm volatile("st.global.cg.u32 [%0], %1;"
                    :
-                   : "l"(&g_hc_down16_cnt[tile]), "r"(0u)
+                   : "l"(&g_hc_down16_cnt[rz][tile]), "r"(0u)
                    : "memory");
     }
     s_is_last = last ? 1 : 0;
@@ -376,16 +384,16 @@ __global__ __launch_bounds__(256, 3) void hc_down_silu_inj_m16_packed_kernel(
       float pv;
       asm volatile("ld.global.cg.f32 %0, [%1];"
                    : "=f"(pv)
-                   : "l"(&g_hc_down16_part[s][tile][rr][cc]));
+                   : "l"(&g_hc_down16_part[rz][s][tile][rr][cc]));
       tot += pv;
     }
     if (is_inj) {
       if (cc < 4) {
-        out_inj[static_cast<size_t>(rr) * 4 + cc] = __float2half_rn(tot);
+        inj_row[static_cast<size_t>(rr) * 4 + cc] = __float2half_rn(tot);
       }
     } else {
       const float scaled = __half2float(__float2half_rn(tot)) * 0.25f;
-      out_lora[static_cast<size_t>(rr) * kLora + tile * 8 + cc] =
+      lora_row[static_cast<size_t>(rr) * kLora + tile * 8 + cc] =
           __float2half_rn(silu_f32(scaled));
     }
   }
@@ -394,7 +402,7 @@ __global__ __launch_bounds__(256, 3) void hc_down_silu_inj_m16_packed_kernel(
 __global__ __launch_bounds__(256, 2) void hc_up_mix_m16_packed_kernel(
     const __half* __restrict__ lora, const __half* __restrict__ w_up_packed,
     const __half* __restrict__ x_normed, __half* __restrict__ out_hidden,
-    int m) {
+    int total_m) {
   constexpr int kHidden = 2048;
   constexpr int kLora = 256;
 
@@ -410,9 +418,15 @@ __global__ __launch_bounds__(256, 2) void hc_up_mix_m16_packed_kernel(
   const int slot = (lane & 7) | ((lane & 16) >> 1);
   const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int tile_idx = static_cast<int>(blockIdx.x);  // 0..127
+  const int row_off = static_cast<int>(blockIdx.y) * 16;
+  const int m = min(16, total_m - row_off);
+  if (m <= 0) return;
   const int begin = split * 4;
 
-  const __half* x_base = lora;
+  const __half* x_base = lora + static_cast<size_t>(row_off) * kLora;
+  const __half* x_norm_row =
+      x_normed + static_cast<size_t>(row_off) * 4 * kHidden;
+  __half* out_row = out_hidden + static_cast<size_t>(row_off) * kHidden;
   constexpr int kXK = kLora;
   const size_t wb_base =
       (static_cast<size_t>(tile_idx) * 4 + b) * 16;
@@ -463,10 +477,10 @@ __global__ __launch_bounds__(256, 2) void hc_up_mix_m16_packed_kernel(
       const float gb = s_part[br][0][tid] + s_part[br][1][tid] +
                        s_part[br][2][tid] + s_part[br][3][tid];
       const float xb = __half2float(__ldg(
-          x_normed + (static_cast<size_t>(rr) * 4 + br) * kHidden + gcol));
+          x_norm_row + (static_cast<size_t>(rr) * 4 + br) * kHidden + gcol));
       sum = fmaf(fast_sigmoid_f32(__half2float(__float2half_rn(gb))), xb, sum);
     }
-    out_hidden[static_cast<size_t>(rr) * kHidden + gcol] =
+    out_row[static_cast<size_t>(rr) * kHidden + gcol] =
         __float2half_rn(sum * 0.25f);
   }
 }
@@ -724,19 +738,21 @@ OnecatStatus onecat_hc_down_silu_inj_m8_packed(
   const auto* w_base = static_cast<const __half*>(w_down_packed);
   auto* lora_base = static_cast<__half*>(out_lora);
   auto* inj_base = static_cast<__half*>(out_inj);
-  for (int32_t off = 0; off < num_tokens; off += 16) {
-    const int32_t chunk = std::min<int32_t>(num_tokens - off, 16);
+  if (num_tokens <= 8) {
+    hc_down_silu_inj_m8_packed_kernel<<<dim3(gx, 4u), 256, 0, cu_stream>>>(
+        x_base, w_base, lora_base, has_inj ? inj_base : nullptr, num_tokens);
+    return onecat::detail::check_cuda(
+        cudaGetLastError(), "onecat_hc_down_silu_inj_m8_packed");
+  }
+  for (int32_t off = 0; off < num_tokens; off += 32) {
+    const int32_t chunk = std::min<int32_t>(num_tokens - off, 32);
+    const unsigned gz = static_cast<unsigned>((chunk + 15) / 16);
     const __half* x = x_base + static_cast<size_t>(off) * 8192;
     __half* lora = lora_base + static_cast<size_t>(off) * 256;
     __half* inj =
         has_inj ? (inj_base + static_cast<size_t>(off) * 4) : nullptr;
-    if (chunk > 8) {
-      hc_down_silu_inj_m16_packed_kernel<<<dim3(gx, 4u), 256, 0, cu_stream>>>(
-          x, w_base, lora, inj, chunk);
-    } else {
-      hc_down_silu_inj_m8_packed_kernel<<<dim3(gx, 4u), 256, 0, cu_stream>>>(
-          x, w_base, lora, inj, chunk);
-    }
+    hc_down_silu_inj_m16_packed_kernel<<<dim3(gx, 4u, gz), 256, 0, cu_stream>>>(
+        x, w_base, lora, inj, chunk);
     OnecatStatus st = onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_hc_down_silu_inj_m8_packed");
     if (st != ONECAT_OK) return st;
@@ -771,23 +787,17 @@ OnecatStatus onecat_hc_up_mix_m8_packed(const void* lora,
   const auto* w_base = static_cast<const __half*>(w_up_packed);
   const auto* x_base = static_cast<const __half*>(x_normed);
   auto* out_base = static_cast<__half*>(out_hidden);
-  for (int32_t off = 0; off < num_tokens; off += 16) {
-    const int32_t chunk = std::min<int32_t>(num_tokens - off, 16);
-    const __half* lora_in = lora_base + static_cast<size_t>(off) * 256;
-    const __half* x = x_base + static_cast<size_t>(off) * 8192;
-    __half* out = out_base + static_cast<size_t>(off) * 2048;
-    if (chunk > 8) {
-      hc_up_mix_m16_packed_kernel<<<128u, 256, 0, cu_stream>>>(
-          lora_in, w_base, x, out, chunk);
-    } else {
-      hc_up_mix_m8_packed_kernel<<<128u, 256, 0, cu_stream>>>(
-          lora_in, w_base, x, out, chunk);
-    }
-    OnecatStatus st = onecat::detail::check_cuda(
+  if (num_tokens <= 8) {
+    hc_up_mix_m8_packed_kernel<<<128u, 256, 0, cu_stream>>>(
+        lora_base, w_base, x_base, out_base, num_tokens);
+    return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_hc_up_mix_m8_packed");
-    if (st != ONECAT_OK) return st;
   }
-  return ONECAT_OK;
+  const unsigned gy = static_cast<unsigned>((num_tokens + 15) / 16);
+  hc_up_mix_m16_packed_kernel<<<dim3(128u, gy), 256, 0, cu_stream>>>(
+      lora_base, w_base, x_base, out_base, num_tokens);
+  return onecat::detail::check_cuda(
+      cudaGetLastError(), "onecat_hc_up_mix_m8_packed");
 }
 
 

@@ -253,12 +253,11 @@ pub(crate) fn evaluate_qwen4_single(
     let mut avail_kv_bytes = free_after_base.saturating_sub(prefix_gdn_budget_bytes);
     let mut num_kv_blocks = avail_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
 
-    // Mirror `qwen4_moe::buffers::alloc_kv_and_gdn_caches` DFlash2 2048 sliding KV ring decoupling
-    // when Mini-PD is inactive, PP==1, QSA+GDN are present, and `meta[10]` carries a positive window.
+    // Mirror `qwen4_moe::buffers::alloc_kv_and_gdn_caches` FP16 DFlash2 2048 sliding KV ring
+    // decoupling (active with or without Mini-PD PrefillLane when PP==1, QSA+GDN present).
     let phys_gdn_slots = phys_gdn_no_lane + lane_extra_gdn_slots;
     if has_dflash2
         && df_kv_bytes > 0
-        && !prefill_lane.enabled
         && config.pp_size == 1
         && has_qsa_indexer
         && num_gdn_layers > 0
@@ -275,6 +274,12 @@ pub(crate) fn evaluate_qwen4_single(
             .and_then(|b| b.checked_add(1))
             .filter(|&b| b < num_kv_blocks)
         {
+            let (df_layers, df_kv_total, df_hd) = pack_probe
+                .and_then(|p| p.df_kv_geom)
+                .unwrap_or((5, model_cfg.num_key_value_heads, 128));
+            let df_local_kv = (df_kv_total / config.tp_size.max(1)).max(1) as u64;
+            let df_ring_fp16_bytes =
+                (df_layers as u64) * 2 * (config.block_size as u64) * df_local_kv * (df_hd as u64) * 2;
             let ctx_for_tbl = if config.max_context > 0 {
                 config.max_context
             } else if model_cfg.max_position_embeddings > 0 {
@@ -286,7 +291,7 @@ pub(crate) fn evaluate_qwen4_single(
                 .saturating_mul(ctx_for_tbl.div_ceil(config.block_size) + 1)
                 .saturating_mul(4)) as u64;
             let ring_reserved = (ring_blocks as u64)
-                .saturating_mul(df_kv_bytes)
+                .saturating_mul(df_ring_fp16_bytes)
                 .saturating_add(table_bytes)
                 .saturating_add((max_step_tokens as u64) * 4)
                 .saturating_add(65_536);

@@ -329,6 +329,19 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
             self.shared
                 .zero_recurrent_slots_shared(&step.reset_state_slots, false, stream)?;
         }
+        if let Some(df) = self.shared.dflash2.as_deref()
+            && let Some(layout) = df.ring_layout
+            && (!chunk.restore_gdn_copies.is_empty() || !step.reset_state_slots.is_empty())
+        {
+            layout.sync_prefix_shared(
+                df,
+                &self.shared.gdn_pool,
+                step,
+                &chunk.restore_gdn_copies,
+                true,
+                stream,
+            )?;
+        }
 
         let num_seqs = step.num_seqs as usize;
         let num_tokens = step.num_tokens as usize;
@@ -457,8 +470,20 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
         )?;
 
         // 6. Populate speculative context KV on the lane stream (DFlash2 OR standalone MTP).
-        if let (Some(df), Some(df_sc)) = (self.shared.dflash2.as_deref(), self.df_scratch.as_ref())
+        if let (Some(df), Some(df_sc)) = (self.shared.dflash2.as_deref(), self.df_scratch.as_mut())
         {
+            let df_slots = if let (Some(layout), Some(d_slots), Some(h_slots)) = (
+                df.ring_layout,
+                df_sc.d_ring_prefill_slots.as_ref(),
+                df_sc.h_ring_prefill_slots.as_mut(),
+            ) {
+                let host = &mut h_slots[..num_tokens];
+                layout.prefill(step, &self.shared.gdn_pool, df.ring_active, host)?;
+                d_slots.copy_from_host_slice(host, stream)?;
+                DevicePtr::from_buf(d_slots)
+            } else {
+                ptrs.slot_mapping
+            };
             let sc_ref = df_sc.as_ref();
             df.populate_context_kv_with_scratch(
                 sess,
@@ -469,7 +494,7 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
                 dims.num_tokens,
                 dims.max_q_len,
                 ptrs.rope_positions,
-                ptrs.slot_mapping,
+                df_slots,
                 stream,
             )?;
         } else if let (Some(mtp), Some(mtp_sc)) =
@@ -527,6 +552,18 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
         if !chunk.save_gdn_copies.is_empty() {
             self.shared
                 .save_recurrent_slots_shared(&chunk.save_gdn_copies, stream)?;
+            if let Some(df) = self.shared.dflash2.as_deref()
+                && let Some(layout) = df.ring_layout
+            {
+                layout.sync_prefix_shared(
+                    df,
+                    &self.shared.gdn_pool,
+                    step,
+                    &chunk.save_gdn_copies,
+                    false,
+                    stream,
+                )?;
+            }
         }
 
         Ok(())

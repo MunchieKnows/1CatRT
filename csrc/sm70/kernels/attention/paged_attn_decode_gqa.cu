@@ -3,6 +3,7 @@
 // (head_dim = 64, 128; FP16 / INT8 / FP8 KV). Zero getenv, lmem == 0.
 
 #include "paged_attn_common.cuh"
+#include "paged_attn_prefill_fa2.cuh"
 
 namespace {
 
@@ -30,11 +31,9 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
   constexpr int32_t kBM = 32;
   constexpr int32_t kBN = 32;
   constexpr int32_t kDChunk = (kHeadDim == 256) ? 128 : kHeadDim;
-  constexpr int32_t kPStride = 40;
 
   __shared__ alignas(16) __half s_q[kBM][kHeadDim];
   __shared__ alignas(16) __half s_kv[kBN][kDChunk];
-  __shared__ alignas(16) __half s_p[kBM][kPStride];
   __shared__ int64_t s_slot_head[kBN];
   __shared__ int64_t s_q_row[kBM];
   __shared__ int32_t s_qi[kBM];
@@ -264,7 +263,8 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
     MmaTile8x32 s_acc;
     s_acc.zero();
 
-    load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, 128, true>(
+    onecat::paged_attn_fa2::load_kv_chunk_to_smem_cg<kHeadDim, kDChunk, kCodec,
+                                                     128>(
         &s_kv[0][0], k_cache, s_slot_head, s_valid, 0, tid);
     if constexpr (kHeadDim == 256) {
       // Zero-reg L2 prefetch of K chunk 1 (128..255) while QK0 executes.
@@ -287,7 +287,8 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
 
     if constexpr (kHeadDim == 256) {
       __syncthreads();
-      load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, 128, true>(
+      onecat::paged_attn_fa2::load_kv_chunk_to_smem_cg<kHeadDim, kDChunk,
+                                                       kCodec, 128>(
           &s_kv[0][0], k_cache, s_slot_head, s_valid, 128, tid);
       // Zero-reg L2 prefetch of V chunk 0 while QK1 + online softmax execute.
       {
@@ -309,7 +310,8 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
       }
     }
 
-    // 3. Branch-free in-register online softmax & P packing for active warps.
+    // 3. Branch-free in-register online softmax & register-only RegP32 repack.
+    onecat::sm70_fa2::RegP32 reg_p;
     if (warp_active) {
       const int32_t kv0 = kv_tile + c0 + 0;
       const int32_t kv1 = kv_tile + c0 + 1;
@@ -387,33 +389,21 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
       o_acc.scale_rows(alpha_e, alpha_o);
 
       if constexpr (kCodec == ONECAT_KV_FP16) {
-        *reinterpret_cast<half2*>(&s_p[r_e][c0 + 0]) =
-            __floats2half2_rn(pe0, pe1);
-        *reinterpret_cast<half2*>(&s_p[r_e][c0 + 4]) =
-            __floats2half2_rn(pe4, pe5);
-        *reinterpret_cast<half2*>(&s_p[r_o][c0 + 0]) =
-            __floats2half2_rn(po2, po3);
-        *reinterpret_cast<half2*>(&s_p[r_o][c0 + 4]) =
-            __floats2half2_rn(po6, po7);
+        reg_p.pack_f32(pe0, pe1, pe4, pe5, po2, po3, po6, po7, lane);
       } else {
         const float vs0 = s_vs[c0 + 0];
         const float vs1 = s_vs[c0 + 1];
         const float vs4 = s_vs[c0 + 4];
         const float vs5 = s_vs[c0 + 5];
-        *reinterpret_cast<half2*>(&s_p[r_e][c0 + 0]) =
-            __floats2half2_rn(pe0 * vs0, pe1 * vs1);
-        *reinterpret_cast<half2*>(&s_p[r_e][c0 + 4]) =
-            __floats2half2_rn(pe4 * vs4, pe5 * vs5);
-        *reinterpret_cast<half2*>(&s_p[r_o][c0 + 0]) =
-            __floats2half2_rn(po2 * vs0, po3 * vs1);
-        *reinterpret_cast<half2*>(&s_p[r_o][c0 + 4]) =
-            __floats2half2_rn(po6 * vs4, po7 * vs5);
+        reg_p.pack_f32(pe0 * vs0, pe1 * vs1, pe4 * vs4, pe5 * vs5, po2 * vs0,
+                       po3 * vs1, po6 * vs4, po7 * vs5, lane);
       }
     }
     __syncthreads();
 
     // 4. PV via Volta HMMA884 (loads V ONCE for all up to 32 grouped queries).
-    load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, 128, true>(
+    onecat::paged_attn_fa2::load_kv_chunk_to_smem_cg<kHeadDim, kDChunk, kCodec,
+                                                     128>(
         &s_kv[0][0], v_cache, s_slot_head, s_valid, 0, tid);
     if constexpr (kHeadDim == 256) {
       // Zero-reg L2 prefetch of V chunk 1 (128..255) while PV0 executes.
@@ -432,29 +422,30 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
 
     if constexpr (kHeadDim == 64) {
       if (warp_active) {
-        pv_accumulate_2tiles(o_acc.t0, o_acc.t1, &s_p[q_row_smem][0],
-                             &s_kv[0][0], pv_base_c4, v_k_sub);
+        onecat::paged_attn_fa2::pv_accumulate_2tiles_regp(
+            o_acc.t0, o_acc.t1, reg_p, &s_kv[0][0], pv_base_c4, v_k_sub, lane);
       }
     } else if constexpr (kHeadDim == 128) {
       if (warp_active) {
-        pv_accumulate_4tiles(o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3,
-                             &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
-                             v_k_sub);
+        onecat::paged_attn_fa2::pv_accumulate_4tiles_regp(
+            o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3, reg_p, &s_kv[0][0],
+            pv_base_c4, v_k_sub, lane);
       }
     } else {
       if (warp_active) {
-        pv_accumulate_4tiles(o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3,
-                             &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
-                             v_k_sub);
+        onecat::paged_attn_fa2::pv_accumulate_4tiles_regp(
+            o_acc.t0, o_acc.t1, o_acc.t2, o_acc.t3, reg_p, &s_kv[0][0],
+            pv_base_c4, v_k_sub, lane);
       }
       __syncthreads();
-      load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, 128>(
+      onecat::paged_attn_fa2::load_kv_chunk_to_smem_cg<kHeadDim, kDChunk,
+                                                       kCodec, 128>(
           &s_kv[0][0], v_cache, s_slot_head, s_valid, 128, tid);
       __syncthreads();
       if (warp_active) {
-        pv_accumulate_4tiles(o_acc.t4, o_acc.t5, o_acc.t6, o_acc.t7,
-                             &s_p[q_row_smem][0], &s_kv[0][0], pv_base_c4,
-                             v_k_sub);
+        onecat::paged_attn_fa2::pv_accumulate_4tiles_regp(
+            o_acc.t4, o_acc.t5, o_acc.t6, o_acc.t7, reg_p, &s_kv[0][0],
+            pv_base_c4, v_k_sub, lane);
       }
     }
     __syncthreads();
@@ -496,14 +487,7 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
               : (partial_o + (q_row * num_splits + split_idx) * kHeadDim +
                  c8 * 8);
       const uint4 val = *reinterpret_cast<const uint4*>(&s_q[r][c8 * 8]);
-      if ((reinterpret_cast<uintptr_t>(dst_p) & 15u) == 0u) {
-        *reinterpret_cast<uint4*>(dst_p) = val;
-      } else {
-        const __half* src_h = reinterpret_cast<const __half*>(&val);
-        for (int32_t j = 0; j < 8; ++j) {
-          dst_p[j] = src_h[j];
-        }
-      }
+      onecat::sm70_fa2::store_half8_cg(dst_p, val);
     }
   }
 }

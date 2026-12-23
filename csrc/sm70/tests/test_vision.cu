@@ -704,6 +704,44 @@ bool test_varlen_sdpa(OnecatSession sess, OnecatStream st) {
         "[BENCH] varlen_sdpa(4x576 tok, H=16, D=72): %.1f us (%.2f TFLOPS)\n",
         us, (flops / 1e12) / (us * 1e-6));
   }
+
+  // High-res single-image Qwen4 ViT benchmark (1 x 4096 tok = 1024x1024, H=16, D=72).
+  {
+    const int32_t num_images = 1;
+    const int32_t seq_len = 4096;
+    const int32_t num_heads = 16;
+    const int32_t head_dim = 72;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const size_t elems = static_cast<size_t>(seq_len) * num_heads * head_dim;
+    std::vector<int32_t> cu = {0, seq_len};
+    DevBuf<half> d_q(sess, elems), d_k(sess, elems), d_v(sess, elems),
+        d_o(sess, elems);
+    DevBuf<int32_t> d_cu(sess, cu.size());
+    CHECK_OK(onecat_memset_async(d_q.ptr, 0, elems * sizeof(half), st));
+    CHECK_OK(onecat_memset_async(d_k.ptr, 0, elems * sizeof(half), st));
+    CHECK_OK(onecat_memset_async(d_v.ptr, 0, elems * sizeof(half), st));
+    CHECK_COND(d_cu.upload(cu, st), "upload bench 4096 cu");
+
+    OnecatVisionSdpaDesc bench_sdpa{};
+    bench_sdpa.q = d_q.ptr;
+    bench_sdpa.k = d_k.ptr;
+    bench_sdpa.v = d_v.ptr;
+    bench_sdpa.cu_seqlens = d_cu.ptr;
+    bench_sdpa.output = d_o.ptr;
+    bench_sdpa.total_tokens = seq_len;
+    bench_sdpa.num_images = num_images;
+    bench_sdpa.num_heads = num_heads;
+    bench_sdpa.head_dim = head_dim;
+    bench_sdpa.softmax_scale = scale;
+    const float us = bench_us(sess, st, 3, 15, [&]() {
+      onecat_vision_varlen_sdpa_fp16(&bench_sdpa, st);
+    });
+    const double flops = 4.0 * num_heads * static_cast<double>(seq_len) *
+                         seq_len * head_dim;
+    std::printf(
+        "[BENCH] varlen_sdpa(1x4096 tok, H=16, D=72): %.1f us (%.2f TFLOPS)\n",
+        us, (flops / 1e12) / (us * 1e-6));
+  }
   return true;
 }
 
